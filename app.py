@@ -1355,6 +1355,15 @@ async def limit_body_and_add_headers(request: Request, call_next):
         response.headers.setdefault(k, v)
     return response
 
+from fastapi.middleware.cors import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
 
 class TextPart(BaseModel):
     type: str = Field(default="text", max_length=20)
