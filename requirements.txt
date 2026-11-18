@@ -1,0 +1,21 @@
+# inti
+groq
+fastembed
+numpy
+pypdf
+python-dotenv
+fastapi
+uvicorn[standard]
+python-multipart
+# format dokumen
+python-docx
+openpyxl
+python-pptx
+# OCR (opsional; butuh program Tesseract + bahasa 'ind')
+pytesseract
+pillow
+pypdfium2
+# evaluasi & test (opsional)
+pytest
+httpx
+matplotlib
