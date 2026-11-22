@@ -11,7 +11,7 @@ Isi:
 Dependency TAMBAHAN (semuanya opsional; kalau tidak ada, fiturnya mati dengan pesan di layar):
   OCR      : pip install pypdfium2 pytesseract pillow
              + program Tesseract (Windows: installer UB Mannheim; Linux: apt install tesseract-ocr tesseract-ocr-ind)
-  Reranker : memakai sentence-transformers yang sudah terpasang (model diunduh sekali saat pertama jalan)
+  Reranker : memakai fastembed yang sudah terpasang (model diunduh sekali saat pertama jalan)
 
 .env opsional:
   HYBRID=1                    # 0 = vektor saja (untuk membandingkan di eval)

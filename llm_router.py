@@ -31,7 +31,7 @@ import time
 from collections import deque
 from typing import NamedTuple
 
-from ops import _retry_after, log_event, with_retry
+from ops import _is_network_error, _retry_after, log_event, with_retry
 
 
 # ============================================================
@@ -195,7 +195,7 @@ def _should_try_next(e: Exception) -> bool:
     code = getattr(e, "status_code", None)
     if isinstance(code, int):
         return code not in (401, 403)
-    return type(e).__name__ in {"APIConnectionError", "APITimeoutError"} or isinstance(e, (TimeoutError, ConnectionError))
+    return _is_network_error(e)
 
 
 class LLMRouter:

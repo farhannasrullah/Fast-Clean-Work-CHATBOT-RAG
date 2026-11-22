@@ -1,0 +1,5 @@
+# evaluasi & test (tidak ikut image produksi)
+-r requirements.txt
+pytest
+httpx
+matplotlib

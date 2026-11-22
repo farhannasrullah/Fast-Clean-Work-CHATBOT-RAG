@@ -1,1 +1,10 @@
 .env
+# data & hasil jalan (berisi pertanyaan orang tua / dokumen sekolah)
+logs/
+docs/
+docs_archive/
+.rag_index/
+# cache & kunci
+.fastembed_cache/
+__pycache__/
+*firebase-adminsdk*.json

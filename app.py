@@ -2,14 +2,14 @@
 app.py: chatbot RAG "Kak Bina" (satu file): RAG + Groq + FastAPI + UI chat.
 
 Install:
-  pip install groq sentence-transformers numpy pypdf python-dotenv fastapi "uvicorn[standard]" python-multipart
-  pip install python-docx openpyxl python-pptx pytesseract pillow
+  pip install -r requirements.txt
   (Tesseract OCR harus terpasang, lengkap dengan bahasa Indonesia)
 
 .env (folder yang sama):
   GROQ_API_KEY=gsk_xxxxx
   ADMIN_TOKEN=isi_password_panjang_acak
   TRUST_PROXY=0
+  CORS_ORIGINS=          # opsional: origin lain yang boleh memanggil API dari browser, pisahkan koma
 
 File pendamping: security.py, rag_quality.py, ops.py, llm_router.py
 
@@ -17,7 +17,7 @@ Format dokumen: .pdf .docx .xlsx .pptx .csv .txt .md dan foto (.jpg .jpeg .png .
 
 Jalankan:
   python app.py
-  buka http://localhost:8000, klik "Unggah dokumen" (password admin),
+  buka http://localhost:8000, klik "Unggah dokumen" (token admin), atau /admin untuk unggah/unduh/hapus,
   atau taruh file di folder docs/ lalu restart.
 """
 
@@ -27,6 +27,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shutil
 import sys
 import threading
 import time
@@ -43,7 +45,7 @@ import anyio
 import numpy as np
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from groq import Groq
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
@@ -51,13 +53,15 @@ from fastembed import TextEmbedding
 
 load_dotenv()  # harus sebelum modul lokal (mereka membaca env)
 
-from security import RateLimiter, require_admin, save_document
+import firestore_store as fs
+from security import (AUTH_VERIFY_URL, IMAGE_EXT, SESSION_COOKIE, STATE_COOKIE, SUPPORTED_EXT, RateLimiter, current_user,
+                      login_url, require_admin, save_document, verify_token)
 from ops import (LOG_QUESTIONS, FeedbackStore, IndexStatus, clip_q, compute_stats, friendly_error,
                  log_event, setup_logging)
-from rag_quality import (BM25, CHUNKER_VERSION, hybrid_rank, is_critical, load_reranker, ocr_pages,
+from rag_quality import (_MARK_RE, BM25, CHUNKER_VERSION, hybrid_rank, is_critical, load_reranker, ocr_pages,
                          postprocess_answer, structured_chunks)
 from llm_router import (LLMRouter, PromptGuard, QuotaTracker, chain_of, load_limits, parse_models,
-                        strip_think)
+                        strip_think, total_tokens)
 
 
 # ============================================================
@@ -66,7 +70,6 @@ from llm_router import (LLMRouter, PromptGuard, QuotaTracker, chain_of, load_lim
 BOT_NAME = os.getenv("BOT_NAME", "Kak Bina")
 SCHOOL_NAME = os.getenv("SCHOOL_NAME", "TK Islam Teladan Bina Fitrah")
 MAX_UPLOAD = 10 * 1024 * 1024  # per file
-IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
 
 
 def env_flag(name: str, default: bool = True) -> bool:
@@ -161,9 +164,6 @@ class Config:
     # Ketahanan panggilan LLM
     groq_timeout: float = env_float("GROQ_TIMEOUT", 45)
     llm_attempts: int = env_int("LLM_ATTEMPTS", 3)
-
-    supported_ext: tuple = field(
-        default=(".txt", ".md", ".pdf", ".docx", ".xlsx", ".pptx", ".csv") + IMAGE_EXT)
 
 
 SYSTEM_PROMPT = """Kamu adalah Kak Bina, asisten virtual TK Islam Teladan Bina Fitrah. Lawan bicaramu umumnya orang tua / calon wali murid: gunakan bahasa yang ramah, sopan, dan mudah dipahami.
@@ -279,7 +279,7 @@ def doc_files(cfg: Config) -> list[Path]:
     if not cfg.docs_dir.exists():
         return []
     return [p for p in sorted(cfg.docs_dir.rglob("*"))
-            if p.is_file() and p.suffix.lower() in cfg.supported_ext and not p.name.startswith("~$")]
+            if p.is_file() and p.suffix.lower() in SUPPORTED_EXT and not p.name.startswith("~$")]
 
 
 def read_docx(path: Path) -> str:
@@ -357,7 +357,7 @@ def read_image(path: Path, cfg: Config) -> str:
     from PIL import Image, ImageOps
 
     digest = hashlib.sha1(path.read_bytes()).hexdigest()
-    cache = cfg.index_dir / "ocr_cache" / f"img-{digest}.txt"
+    cache = cfg.index_dir / "ocr_cache" / f"img-{digest}-{cfg.ocr_lang.replace('+', '_')}.txt"
     if cache.exists():
         return cache.read_text(encoding="utf-8")
 
@@ -857,8 +857,6 @@ class TTLCache:
 # RAG CHATBOT
 # ============================================================
 class RAGChatbot:
-    _UNKNOWN_RE = re.compile(r"\[\[\s*TIDAK_TAHU\s*\]\]", re.I)
-
     def __init__(self, cfg: Config):
         if not cfg.groq_api_key:
             sys.exit("[!] GROQ_API_KEY belum diset. Isi di file .env atau environment variable.")
@@ -896,10 +894,15 @@ class RAGChatbot:
         self.store.load_or_build(force=force)
 
     # --- penjaga prompt (jalan paralel dengan rewrite dan retrieval) ---
-    def _guard_start(self, question: str, rid: str):
+    def _guard_start(self, question: str, history: list[dict], rid: str):
         if self.guard.mode == "off":
             return None
-        return self._guard_pool.submit(self.guard.check, question, rid)
+        # riwayat dikirim klien dan bisa dipalsukan, jadi pesan user terakhir ikut diperiksa.
+        # shortcut: hanya pertanyaan + pesan user terakhir yang diperiksa (Prompt Guard ~1.800 karakter);
+        # giliran user lebih lama dan giliran asisten lolos. Simpan riwayat di server bila mode block wajib ketat.
+        prev = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+        text = f"{question[:1000]}\n{prev}" if prev else question
+        return self._guard_pool.submit(self.guard.check, text, rid)
 
     def _guard_blocked(self, fut, question: str, rid: str) -> bool:
         """Mode 'log' hanya mencatat; mode 'block' menolak."""
@@ -947,7 +950,7 @@ class RAGChatbot:
                 messages=[{"role": "user", "content": REWRITE_PROMPT.format(history=hist_text, question=question)}],
                 effort="none", label="rewrite", rid=rid, attempts=2, temperature=0, max_tokens=400,
             )
-            self.quota.settle(slot, getattr(getattr(resp, "usage", None), "total_tokens", None))
+            self.quota.settle(slot, total_tokens(resp))
             return self._clean_rewrite(strip_think(resp.choices[0].message.content or ""), question)
         except Exception as e:
             log_event("rewrite_failed", level="warning", rid=rid, error=type(e).__name__)
@@ -1004,7 +1007,7 @@ class RAGChatbot:
     def _safe_prefix(cls, raw: str) -> str:
         """Teks yang aman ditampilkan saat streaming: penanda [[TIDAK_TAHU]] dibuang,
         ujung teks yang mungkin awal penanda ditahan."""
-        text = strip_think(cls._UNKNOWN_RE.sub("", raw))
+        text = strip_think(_MARK_RE.sub("", raw))
         i = text.rfind("[[")
         if i != -1 and "]]" not in text[i:]:
             return text[:i]
@@ -1049,7 +1052,7 @@ class RAGChatbot:
                 est_tokens=4000, temperature=cfg.temperature, max_tokens=cfg.web_max_tokens,
                 tools=[{"type": "browser_search"}], tool_choice="required",
             )
-            self.quota.settle(slot, getattr(getattr(resp, "usage", None), "total_tokens", None))
+            self.quota.settle(slot, total_tokens(resp))
         except Exception as e:
             log_event("web_failed", level="warning", rid=rid, error=type(e).__name__,
                       status=getattr(e, "status_code", None), detail=str(e)[:200], q=clip_q(question))
@@ -1156,7 +1159,7 @@ class RAGChatbot:
             if hit:
                 log_event("cache_hit", rid=rid, q=clip_q(question))
                 return hit, key, None
-        gfut = self._guard_start(question, rid)
+        gfut = self._guard_start(question, history, rid)
         if is_fresh_fact(question):
             if self._guard_blocked(gfut, question, rid):
                 return self._guard_refusal(), key, gfut
@@ -1268,7 +1271,7 @@ bot: RAGChatbot | None = None
 LOG_DIR = Path(os.getenv("LOG_DIR", "logs"))
 setup_logging(LOG_DIR)
 index_status = IndexStatus()
-feedback_store = FeedbackStore(LOG_DIR / "feedback.jsonl")
+feedback_store = fs.FirestoreFeedback(FeedbackStore(LOG_DIR / "feedback.jsonl"))  # jsonl = buffer offline
 _upload_lock = threading.Lock()  # satu proses unggah + index sekali jalan
 
 
@@ -1287,10 +1290,13 @@ def reindex(force: bool = False) -> None:
     log_event("index_done", force=force, chunks=n, seconds=round(time.perf_counter() - t0, 1))
 
 
-def _reindex_bg(saved: list[str], replaced: list[str]) -> None:
-    """Index di thread terpisah supaya request unggah tidak kena timeout. Status lewat /api/docs."""
+def _reindex_bg(saved: list[str], replaced: list[str], profile_id: str = "backend") -> None:
+    """Index (dan salin isi file ke Firestore) di thread terpisah supaya request unggah tidak kena timeout."""
     try:
+        for name in saved:
+            fs.kb_upsert(name, (bot.cfg.docs_dir / name).read_bytes(), profile_id)
         reindex(force=True)
+        fs.kb_mark_synced(saved)
         log_event("upload", saved=saved, replaced=replaced, chunks=len(bot.store.chunks))
     except Exception:
         pass  # sudah dicatat di reindex() dan IndexStatus
@@ -1302,6 +1308,10 @@ def _reindex_bg(saved: list[str], replaced: list[str]) -> None:
 async def lifespan(app: FastAPI):
     global bot
     log_event("startup")
+    try:  # tanpa ini, Firestore yang tidak terkonfigurasi diam-diam jatuh ke file cadangan
+        log_event("firestore", level="info" if fs.client() else "warning", active=fs.client() is not None)
+    except Exception as e:
+        log_event("firestore", level="error", active=False, error=type(e).__name__, detail=str(e)[:200])
     cfg = Config()
     # tiap stream SSE menahan 1 thread selama menunggu Groq
     anyio.to_thread.current_default_thread_limiter().total_tokens = max(8, cfg.threadpool)
@@ -1322,7 +1332,8 @@ app = FastAPI(title="RAG Chatbot Prototype", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 
 # Body diparsing sebelum require_admin jalan, jadi ukuran harus dibatasi di middleware.
-BODY_LIMITS = {"/api/upload": 5 * MAX_UPLOAD + 1024 * 1024}  # 5 file + overhead multipart
+BODY_LIMITS = {"/api/upload": 5 * MAX_UPLOAD + 1024 * 1024,  # 5 file + overhead multipart
+               "/api/chat": 256 * 1024, "/api/chat/stream": 256 * 1024}  # backend kirim riwayat utuh
 DEFAULT_BODY_LIMIT = 64 * 1024
 
 SECURITY_HEADERS = {
@@ -1355,30 +1366,28 @@ async def limit_body_and_add_headers(request: Request, call_next):
         response.headers.setdefault(k, v)
     return response
 
-from fastapi.middleware.cors import CORSMiddleware
+# Halaman chat satu origin dengan API, jadi CORS hanya untuk origin lain yang disebut di CORS_ORIGINS.
+if CORS_ORIGINS := parse_models(os.getenv("CORS_ORIGINS", "")):
+    from fastapi.middleware.cors import CORSMiddleware
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
-)
+    app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+                       allow_headers=["*"])
 
 
 class TextPart(BaseModel):
     type: str = Field(default="text", max_length=20)
-    text: str = Field(default="", max_length=8000)
+    text: str = ""
 
 
 class HistoryItem(BaseModel):
     role: str = Field(default="user", max_length=20)
-    content: Union[Annotated[str, Field(max_length=8000)],
-                   Annotated[list[TextPart], Field(max_length=10)], None] = ""
+    content: Union[str, Annotated[list[TextPart], Field(max_length=10)], None] = ""  # dipotong di parse_history
 
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     history: list[HistoryItem] = Field(default_factory=list, max_length=16)
+    conversation_id: str | None = Field(default=None, max_length=64)
 
 
 class FeedbackRequest(BaseModel):
@@ -1389,11 +1398,34 @@ class FeedbackRequest(BaseModel):
     comment: str = Field(default="", max_length=500)
 
 
+_stats_cache = TTLCache(ttl=60, maxsize=16)
+
+
+def cached_stats(days: int) -> dict:
+    """compute_stats membaca log + s/d 5.000 feedback Firestore; backend memanggil /api/docs berkala."""
+    hit = _stats_cache.get(str(days))
+    if hit is None:
+        hit = compute_stats(LOG_DIR, feedback_store, days)
+        _stats_cache.put(str(days), hit)
+    return hit
+
+
+def cached_recent_chats(limit: int) -> list[dict]:
+    """Backend memanggil /api/docs sebagai cek kesehatan: tanpa cache, tiap panggilan = s/d `limit` baca Firestore."""
+    hit = _stats_cache.get(f"chats:{limit}")
+    if hit is None:
+        hit = {"rows": fs.recent_chats(limit)}
+        _stats_cache.put(f"chats:{limit}", hit)
+    return hit["rows"]
+
+
 # Batas request per menit
 chat_per_ip = RateLimiter(limit=15, window=60)
 chat_global = RateLimiter(limit=120, window=60, per_ip=False)  # jaga kuota Groq
 admin_per_ip = RateLimiter(limit=10, window=60)                # cegah tebak password
 feedback_per_ip = RateLimiter(limit=10, window=60)
+feedback_global = RateLimiter(limit=60, window=60, per_ip=False)  # feedback.jsonl tidak dirotasi
+docs_per_ip = RateLimiter(limit=60, window=60)                  # backend utama memanggil /api/docs berkala
 
 
 def to_text(content) -> str:
@@ -1450,22 +1482,101 @@ def static_file(name: str):
                         headers={"Cache-Control": "public, max-age=86400"})
 
 
+def _to_login(request: Request):
+    """Redirect ke web utama dengan state acak (disimpan di cookie 10 menit)."""
+    state = uuid.uuid4().hex
+    target = login_url(str(request.url.remove_query_params(["token", "state"])), state)
+    if not target:
+        return HTMLResponse("Sesi tidak valid.", status_code=401)
+    resp = RedirectResponse(target, status_code=303)
+    resp.set_cookie(STATE_COOKIE, state, httponly=True, samesite="lax", max_age=600,
+                    secure=request.url.scheme == "https")
+    return resp
+
+
+def _page_guard(request: Request, token: str, state: str, admin: bool = False):
+    """SSO untuk halaman: ?token=&state= dari web utama -> cookie sesi; tanpa sesi valid -> redirect ke web utama.
+    state wajib sama dengan cookie: link berisi token milik orang lain (login CSRF) ditolak."""
+    if not AUTH_VERIFY_URL:
+        return None
+    if token:
+        expected = request.cookies.get(STATE_COOKIE, "")
+        if not (expected and secrets.compare_digest(state, expected)) or verify_token(token) is None:
+            return _to_login(request)
+        resp = RedirectResponse(str(request.url.remove_query_params(["token", "state"])), status_code=303)
+        resp.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", secure=request.url.scheme == "https")
+        resp.delete_cookie(STATE_COOKIE)
+        return resp
+    try:
+        user = current_user(request)
+    except HTTPException as e:
+        if e.status_code != 401:
+            raise
+        return _to_login(request)
+    if admin and user["role"] != "admin":
+        return HTMLResponse("Halaman ini hanya untuk admin.", status_code=403)
+    return None
+
+
 @app.get("/", response_class=HTMLResponse)
-def home():
-    return (HTML_PAGE.replace("__SCRIPTS__", _script_tags())
-            .replace("__BOT__", BOT_NAME).replace("__SCHOOL__", SCHOOL_NAME))
+def home(request: Request, token: str = Query("", max_length=4096), state: str = Query("", max_length=128)):
+    if (resp := _page_guard(request, token, state)) is not None:
+        return resp
+    resp = HTMLResponse(HTML_PAGE.replace("__SCRIPTS__", _script_tags())
+                        .replace("__BOT__", BOT_NAME).replace("__SCHOOL__", SCHOOL_NAME))
+    if not AUTH_VERIFY_URL and not _VISITOR_RE.fullmatch(request.cookies.get(VISITOR_COOKIE, "")):
+        resp.set_cookie(VISITOR_COOKIE, uuid.uuid4().hex, httponly=True, samesite="lax",
+                        max_age=fs.RETENTION_DAYS * 86400, secure=request.url.scheme == "https")
+    return resp
 
 
 @app.get("/admin", response_class=HTMLResponse)
-def admin_page():
+def admin_page(request: Request, token: str = Query("", max_length=4096), state: str = Query("", max_length=128)):
+    if (resp := _page_guard(request, token, state, admin=True)) is not None:
+        return resp
     return ADMIN_PAGE.replace("__BOT__", BOT_NAME).replace("__SCHOOL__", SCHOOL_NAME)
 
 
-@app.get("/api/docs")
-def list_docs():
-    # Publik: nama file terlihat semua pengunjung, jangan unggah dokumen rahasia.
-    files = sorted(str(p.relative_to(bot.cfg.docs_dir)) for p in doc_files(bot.cfg))
-    return {"files": files, "chunks": len(bot.store.chunks), "state": index_status.snapshot()["state"]}
+@app.get("/api/docs", dependencies=[Depends(docs_per_ip), Depends(require_admin)])
+def list_docs(limit: int = Query(200, ge=1, le=1000), days: int = Query(7, ge=1, le=90)):
+    """Untuk backend utama (header x-admin-token): dokumen, chat_logs terbaru, dan statistik dasbor."""
+    paths = sorted(doc_files(bot.cfg))
+    files = [str(p.relative_to(bot.cfg.docs_dir)) for p in paths]
+    stats = [p.stat() for p in paths]
+    info = [{"name": f, "size": st.st_size, "modified": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="minutes")}
+            for f, st in zip(files, stats)]
+    return {"files": files, "file_info": info, "chunks": len(bot.store.chunks), "state": index_status.snapshot()["state"],
+            "chat_logs": cached_recent_chats(limit), "stats": cached_stats(days)}
+
+
+@app.get("/api/docs/{name}", dependencies=[Depends(docs_per_ip), Depends(require_admin)])
+def download_doc(name: str):
+    """Unduh file asli dokumen RAG (admin)."""
+    path = bot.cfg.docs_dir / Path(name).name   # nama saja: cegah path traversal
+    if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXT:
+        raise HTTPException(status_code=404, detail="Dokumen tidak ditemukan.")
+    return FileResponse(path, filename=path.name)
+
+
+@app.delete("/api/docs/{name}", dependencies=[Depends(admin_per_ip), Depends(require_admin)])
+def delete_doc(name: str):
+    """Hapus dokumen dari RAG (dipakai backend utama). File dipindah ke arsip, bukan dihapus permanen."""
+    path = bot.cfg.docs_dir / Path(name).name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Dokumen tidak ditemukan.")
+    if not _upload_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Unggahan/indexing lain sedang berjalan. Coba lagi nanti.")
+    try:
+        bot.cfg.archive_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(path), str(bot.cfg.archive_dir / f"{path.stem}.dihapus-{uuid.uuid4().hex[:6]}{path.suffix}"))
+        fs.kb_delete(path.name)
+        index_status.start()
+        threading.Thread(target=_reindex_bg, args=([], []), daemon=True, name="reindex").start()
+    except Exception:
+        _upload_lock.release()
+        raise
+    log_event("doc_deleted", file=path.name)
+    return JSONResponse({"deleted": path.name, "indexing": True}, status_code=202)
 
 
 @app.get("/api/health")
@@ -1473,19 +1584,14 @@ def health():
     s = index_status.snapshot()
     ok = bot is not None and s["state"] != "error"
     return JSONResponse(
-        {"status": "ok" if ok else "degraded", "index": s["state"],
+        {"status": "ok" if ok else "degraded", "index": s["state"], "firestore": fs._db is not None,
          "chunks": len(bot.store.chunks) if bot else 0},
         status_code=200 if ok else 503,
     )
 
 
-@app.get("/api/index-status", dependencies=[Depends(admin_per_ip), Depends(require_admin)])
-def index_state():
-    return index_status.snapshot()
-
-
 @app.post("/api/upload", dependencies=[Depends(admin_per_ip), Depends(require_admin)])
-def upload(files: list[UploadFile] = File(...)):
+def upload(request: Request, files: list[UploadFile] = File(...)):
     cfg = bot.cfg
     if len(files) > cfg.max_upload_files:
         raise HTTPException(status_code=400, detail=f"Maksimal {cfg.max_upload_files} file sekali unggah.")
@@ -1519,7 +1625,9 @@ def upload(files: list[UploadFile] = File(...)):
                                 detail="Tidak ada file valid (.pdf, .docx, .xlsx, .pptx, .csv, .txt, .md, .jpg, .png, .webp).")
 
         index_status.start()
-        threading.Thread(target=_reindex_bg, args=(saved, replaced), daemon=True, name="reindex").start()
+        user = getattr(request.state, "user", None)
+        threading.Thread(target=_reindex_bg, args=(saved, replaced, user["profile_id"] if user else "backend"),
+                         daemon=True, name="reindex").start()
         started = True
         return JSONResponse({"saved": saved, "replaced": replaced, "skipped": skipped, "indexing": True},
                             status_code=202)
@@ -1528,10 +1636,12 @@ def upload(files: list[UploadFile] = File(...)):
             _upload_lock.release()
 
 
-@app.post("/api/feedback", dependencies=[Depends(feedback_per_ip)])
-def feedback(req: FeedbackRequest):
+@app.post("/api/feedback", dependencies=[Depends(current_user), Depends(feedback_per_ip), Depends(feedback_global)])
+def feedback(req: FeedbackRequest, request: Request):
+    user = chat_identity(request)
     feedback_store.add({
         "rid": req.rid,
+        "profile_id": user["profile_id"] if user else None,
         "rating": req.rating,
         "q": clip_q(req.question, 500),
         "a": req.answer[:1500] if LOG_QUESTIONS else None,
@@ -1541,14 +1651,9 @@ def feedback(req: FeedbackRequest):
     return {"ok": True}
 
 
-@app.get("/api/feedback", dependencies=[Depends(admin_per_ip), Depends(require_admin)])
-def feedback_list(n: int = Query(50, ge=1, le=500)):
-    return feedback_store.tail(n)
-
-
 @app.get("/api/stats", dependencies=[Depends(admin_per_ip), Depends(require_admin)])
 def stats(days: int = Query(7, ge=1, le=90)):
-    s = compute_stats(LOG_DIR, feedback_store, days)
+    s = cached_stats(days)
     s["index"] = {**index_status.snapshot(), "chunks": len(bot.store.chunks)}
     s["quota"] = bot.quota.snapshot(extra=chain_of(bot.answer_chain, bot.rewrite_chain))
     s["chains"] = {"answer": bot.answer_chain, "rewrite": bot.rewrite_chain,
@@ -1564,8 +1669,47 @@ def debug_search(q: str = Query(..., max_length=500), k: int = Query(8, ge=1, le
     return [{"score": round(s, 3), "source": c.source, "page": c.page, "text": c.text} for c, s in res]
 
 
-@app.post("/api/chat", dependencies=[Depends(chat_per_ip), Depends(chat_global)])
-def chat(req: ChatRequest):
+CHAT_DEPS = [Depends(current_user), Depends(chat_per_ip), Depends(chat_global)]  # urutan penting: user dulu
+
+
+_fs_bg = ThreadPoolExecutor(max_workers=1, thread_name_prefix="firestore")  # FIFO: urutan log terjaga
+VISITOR_COOKIE = "kb_visitor"
+_VISITOR_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def chat_identity(request: Request) -> dict | None:
+    """Pemilik riwayat: pengguna SSO, atau (SSO mati) pengunjung anonim dari cookie kb_visitor per browser.
+    shortcut: tanpa SSO, riwayat terikat ke cookie browser (hapus cookie = riwayat lama tak terlihat lagi)."""
+    user = getattr(request.state, "user", None)
+    if user:
+        return user
+    v = request.cookies.get(VISITOR_COOKIE, "")
+    return {"profile_id": f"anon-{v}", "rooms": []} if _VISITOR_RE.fullmatch(v) else None
+
+
+def _log_chat(request: Request, message: str, answer: str, rid: str, conversation_id: str | None) -> None:
+    user = chat_identity(request)
+    if user and answer:
+        _fs_bg.submit(fs.log_chat, user, message, answer, rid, conversation_id)
+
+
+@app.get("/api/chat/history")
+def chat_history(request: Request, _=Depends(current_user)):
+    """Riwayat milik pengguna yang sedang masuk (CBAC: tidak bisa membaca milik orang lain)."""
+    user = chat_identity(request)
+    return fs.chat_history(user["profile_id"]) if user else []
+
+
+@app.delete("/api/chat/history")
+def delete_chat_history(request: Request, conversation_id: str | None = Query(None, max_length=64),
+                        _=Depends(current_user)):
+    """Hapus manual: satu percakapan (conversation_id) atau seluruh riwayat milik pengguna."""
+    user = chat_identity(request)
+    return {"deleted": fs.delete_history(user["profile_id"], conversation_id) if user else 0}
+
+
+@app.post("/api/chat", dependencies=CHAT_DEPS)
+def chat(req: ChatRequest, request: Request):
     rid, message, history = parse_chat(req)
     try:
         result = bot.answer(message, history, rid=rid)
@@ -1576,6 +1720,7 @@ def chat(req: ChatRequest):
         raise HTTPException(status_code=status, detail=msg,
                             headers={"Retry-After": "10"} if status == 429 else None)
     result["rid"] = rid
+    _log_chat(request, message, result.get("answer", ""), rid, req.conversation_id)
     return result
 
 
@@ -1583,8 +1728,8 @@ def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-@app.post("/api/chat/stream", dependencies=[Depends(chat_per_ip), Depends(chat_global)])
-def chat_stream(req: ChatRequest):
+@app.post("/api/chat/stream", dependencies=CHAT_DEPS)
+def chat_stream(req: ChatRequest, request: Request):
     rid, message, history = parse_chat(req)
 
     def gen():
@@ -1593,6 +1738,7 @@ def chat_stream(req: ChatRequest):
                 kind = ev.pop("type")
                 if kind == "final":
                     ev["rid"] = rid
+                    _log_chat(request, message, ev.get("answer", ""), rid, req.conversation_id)
                 yield _sse(kind, ev)
         except Exception as e:  # kirim sebagai event, bukan memutus koneksi
             status, msg = friendly_error(e)
@@ -1857,7 +2003,7 @@ details.srcs[open] summary { background: var(--hover); }
     <nav class="convs" id="convList"></nav>
     <div class="side-foot">
       <button class="sbtn" id="upBtn" title="Unggah dokumen (.pdf, .docx, .xlsx, .pptx, .csv, .txt, .md, foto)"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 21h14"/></svg>Unggah dokumen</button>
-      <a class="sbtn" href="/admin" target="_blank" rel="noopener"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg>Dashboard admin</a>
+      <a class="sbtn" href="/admin" target="_blank" rel="noopener"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg>Dokumen &amp; dasbor admin</a>
       <button class="sbtn" id="theme"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" fill="currentColor"/></svg><span id="themeLabel">Mode gelap</span></button>
       <div class="status" id="status">memuat…</div>
     </div>
@@ -1899,8 +2045,8 @@ details.srcs[open] summary { background: var(--hover); }
   </main>
 </div>
 
-<input type="file" id="file" hidden multiple accept=".txt,.md,.pdf,.docx,.xlsx,.pptx,.csv,.jpg,.jpeg,.png,.webp">
 <div id="toast" role="status" aria-live="polite"></div>
+<input type="file" id="file" hidden multiple accept=".txt,.md,.pdf,.docx,.xlsx,.pptx,.csv,.jpg,.jpeg,.png,.webp">
 
 <script>
 const $ = (s, r = document) => r.querySelector(s);
@@ -1928,18 +2074,34 @@ const ICON = {
 };
 sendBtn.innerHTML = ICON.send;
 
-// ---------- riwayat (disimpan di perangkat) ----------
-const KEY = 'kb-convs-v1';
-function loadConvs() {
-  try { const v = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(v) ? v.filter((c) => c && c.id && Array.isArray(c.messages)) : []; }
-  catch (e) { return []; }
-}
+// ---------- riwayat (disimpan di server: chat_logs, terhapus otomatis setelah 5 hari) ----------
+try { localStorage.removeItem('kb-convs-v1'); } catch (e) {}  // riwayat lama di perangkat dibuang
 function saveConvs() {
   convs = convs.slice(0, 50);
   convs.forEach((c) => { if (c.messages.length > 80) c.messages = c.messages.slice(-80); });
-  try { localStorage.setItem(KEY, JSON.stringify(convs)); } catch (e) {}
 }
-let convs = loadConvs(), cur = null, busy = false, ctrl = null, curTw = null;
+let convs = [], cur = null, busy = false, ctrl = null, curTw = null;
+function toLogin(r, d) {  // sesi SSO tidak valid: kembali ke web utama
+  const u = d && d.detail && d.detail.login_url;
+  if (r.status === 401 && u) { location.href = u; return true; }
+  return false;
+}
+async function loadHistory() {
+  try {
+    const r = await fetch('/api/chat/history', { cache: 'no-store' });
+    const rows = await r.json();
+    if (toLogin(r, rows) || !Array.isArray(rows)) return;
+    const by = new Map();
+    rows.forEach((x) => {
+      let c = by.get(x.conversation_id);
+      if (!c) { c = { id: x.conversation_id, title: (x.user_query || '').replace(/\s+/g, ' ').slice(0, 60), updated: 0, messages: [] }; by.set(c.id, c); }
+      c.messages.push({ role: 'user', content: x.user_query }, { role: 'assistant', content: x.ai_response, sources: [] });
+      c.updated = Math.max(c.updated, Date.parse(x.timestamp) || 0);
+    });
+    convs = [...by.values()].sort((a, b) => b.updated - a.updated);
+    renderList();
+  } catch (e) {}
+}
 
 // ---------- tema ----------
 function setTheme(t) {
@@ -2203,7 +2365,7 @@ function groupLabel(ts) {
 }
 function renderList() {
   const nav = $('#convList'); nav.innerHTML = '';
-  if (!convs.length) { nav.appendChild(el('div', 'empty-convs', 'Belum ada percakapan.<br>Riwayat tersimpan di perangkat ini saja.')); return; }
+  if (!convs.length) { nav.appendChild(el('div', 'empty-convs', 'Belum ada percakapan.<br>Riwayat tersimpan 5 hari lalu terhapus otomatis.')); return; }
   let last = '';
   convs.forEach((c) => {
     const g = groupLabel(c.updated || 0);
@@ -2216,6 +2378,7 @@ function renderList() {
       if (busy && cur && cur.id === c.id) return;
       if (!confirm('Hapus percakapan ini?')) return;
       convs = convs.filter((x) => x.id !== c.id); saveConvs();
+      fetch('/api/chat/history?conversation_id=' + encodeURIComponent(c.id), { method: 'DELETE' }).catch(() => {});
       if (cur && cur.id === c.id) newChat(); else renderList();
     };
     row.append(a, del); nav.appendChild(row);
@@ -2279,7 +2442,7 @@ async function send(text) {
   if (!cur) {
     cur = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), title: text.replace(/\s+/g, ' ').slice(0, 60), updated: Date.now(), messages: [] };
   }
-  const history = cur.messages.filter((m) => m.content).map((m) => ({ role: m.role, content: m.content })).slice(-8);
+  const history = cur.messages.filter((m) => m.content).map((m) => ({ role: m.role, content: m.content.slice(0, 800) })).slice(-8);
   cur.messages.push({ role: 'user', content: text }); touchConv();
   input.value = ''; autosize(); setEmpty(false); setTitle();
   const urow = addUser(text);
@@ -2298,12 +2461,14 @@ async function send(text) {
   try {
     const r = await fetch('/api/chat/stream', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text, history }), signal: ctrl.signal,
+      body: JSON.stringify({ message: text, history, conversation_id: cur.id }), signal: ctrl.signal,
     });
     if (!r.ok || !r.body) {
-      let detail = 'HTTP ' + r.status;
-      try { detail = (await r.json()).detail || detail; } catch (e) {}
-      throw new Error(detail);
+      let d = null;
+      try { d = await r.json(); } catch (e) {}
+      if (toLogin(r, d)) return;
+      const det = d && d.detail;
+      throw new Error((typeof det === 'string' ? det : det && det.message) || 'HTTP ' + r.status);
     }
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = '';
@@ -2390,22 +2555,16 @@ $('#toBottom').onclick = () => scroller.scrollTo({ top: scroller.scrollHeight, b
 // ---------- status dan unggah dokumen (admin) ----------
 async function refreshStatus() {
   try {
-    const d = await (await fetch('/api/docs')).json();
-    const s = $('#status');
-    s.textContent = d.state === 'indexing' ? 'Mengindeks dokumen…' : d.files.length + ' dokumen · ' + d.chunks + ' potongan';
-    s.title = d.files.length ? d.files.join('\n') : 'Belum ada dokumen.';
+    const d = await (await fetch('/api/health')).json();
+    $('#status').textContent = d.index === 'indexing' ? 'Mengindeks dokumen…' : d.chunks + ' potongan dokumen';
   } catch (e) { $('#status').textContent = 'Server tidak terhubung'; }
 }
-function adminToken() {
+function adminHeaders() {  // hanya mode lokal tanpa SSO; dengan SSO, peran admin dibaca dari sesi
   let t = '';
   try { t = sessionStorage.getItem('tk-admin') || ''; } catch (e) {}
-  if (!t) {
-    t = (prompt('Masukkan password admin untuk mengunggah dokumen:') || '').trim();
-    try { if (t) sessionStorage.setItem('tk-admin', t); } catch (e) {}
-  }
-  return t;
+  return t ? { 'X-Admin-Token': t } : {};
 }
-$('#upBtn').onclick = () => { if (adminToken()) $('#file').click(); };
+$('#upBtn').onclick = () => $('#file').click();
 $('#file').addEventListener('change', async (e) => {
   const files = Array.from(e.target.files);
   e.target.value = '';
@@ -2414,9 +2573,15 @@ $('#file').addEventListener('change', async (e) => {
   files.forEach((f) => fd.append('files', f));
   toast('Mengunggah…', 60000);
   try {
-    const r = await fetch('/api/upload', { method: 'POST', body: fd, headers: { 'X-Admin-Token': adminToken() } });
+    const r = await fetch('/api/upload', { method: 'POST', body: fd, headers: adminHeaders() });
     const d = await r.json();
-    if (r.status === 401) { try { sessionStorage.removeItem('tk-admin'); } catch (e) {} }
+    if (toLogin(r, d)) return;
+    if (r.status === 401) {
+      const t = (prompt('Masukkan token admin untuk mengunggah dokumen:') || '').trim();
+      try { t ? sessionStorage.setItem('tk-admin', t) : sessionStorage.removeItem('tk-admin'); } catch (e) {}
+      toast(t ? 'Token disimpan. Silakan pilih file lagi.' : 'Unggah dibatalkan.', 4000);
+      return;
+    }
     if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
     const rep = d.replaced && d.replaced.length ? ' (' + d.replaced.length + ' menggantikan versi lama)' : '';
     const skip = d.skipped && d.skipped.length ? ', ' + d.skipped.length + ' dilewati' : '';
@@ -2425,7 +2590,7 @@ $('#file').addEventListener('change', async (e) => {
     let st = 'indexing', info = null;
     for (let i = 0; i < 600 && st === 'indexing'; i++) {
       await new Promise((res) => setTimeout(res, 2000));
-      try { info = await (await fetch('/api/docs')).json(); st = info.state; } catch (e) {}
+      try { info = await (await fetch('/api/health')).json(); st = info.index; } catch (e) {}
     }
     refreshStatus();
     if (st === 'error') toast('File tersimpan, tetapi indexing gagal. Periksa logs/app.log.', 6000);
@@ -2434,7 +2599,7 @@ $('#file').addEventListener('change', async (e) => {
   } catch (err) { toast('Gagal: ' + err.message, 5000); }
 });
 
-greet(); renderList(); setTitle(); refreshStatus(); autosize();
+greet(); renderList(); setTitle(); refreshStatus(); autosize(); loadHistory();
 if (!TOUCH) input.focus();
 </script>
 </body>
@@ -2490,6 +2655,15 @@ th { font-size:11.5px; color:var(--t3); } td.n { text-align:right; font-variant-
   <div id="msg" class="empty">Memuat…</div>
   <div id="content" hidden>
     <div class="grid" id="cards"></div>
+    <div class="card" style="margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <h2 style="margin:0">Dokumen RAG <small id="docState" style="color:var(--t3);font-weight:600"></small></h2>
+        <button id="docUp">Unggah dokumen</button><input type="file" id="docFile" multiple hidden
+          accept=".pdf,.docx,.xlsx,.pptx,.csv,.txt,.md,.jpg,.jpeg,.png,.webp">
+      </div>
+      <p class="hint" style="margin-top:8px">Unggah file bernama sama = ganti versi (versi lama diarsipkan). Hapus = dipindah ke arsip. Maks 5 file, 10 MB per file.</p>
+      <div style="overflow-x:auto"><table id="docs"></table></div>
+    </div>
     <div class="two">
       <div class="card"><h2>Pertanyaan per hari</h2><div class="bars" id="bars"></div></div>
       <div class="card"><h2>Jenis permintaan</h2><table id="kinds"></table></div>
@@ -2514,22 +2688,27 @@ const REASON = { tidak_ada_di_dokumen: 'Tidak ada di dokumen', topik_penting_tan
 const pct = (x) => x == null ? '–' : (x * 100).toFixed(1) + '%';
 const ms = (x) => x == null ? '–' : (x >= 1000 ? (x / 1000).toFixed(1) + ' s' : Math.round(x) + ' ms');
 const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-function token() {
-  let t = ''; try { t = sessionStorage.getItem('tk-admin') || ''; } catch (e) {}
-  if (!t) { t = (prompt('Password admin:') || '').trim(); try { if (t) sessionStorage.setItem('tk-admin', t); } catch (e) {} }
-  return t;
-}
+function token() { let t = ''; try { t = sessionStorage.getItem('tk-admin') || ''; } catch (e) {} return t; }
 function rows(el, list, empty) {
   el.innerHTML = list.length ? list.join('') : '<tr><td class="empty">' + empty + '</td></tr>';
 }
 async function load() {
-  const t = token(); if (!t) { $('#msg').textContent = 'Password dibutuhkan.'; return; }
   $('#msg').hidden = false; $('#msg').textContent = 'Memuat…';
-  const r = await fetch('/api/stats?days=' + $('#days').value, { headers: { 'X-Admin-Token': t } });
-  if (r.status === 401) { try { sessionStorage.removeItem('tk-admin'); } catch (e) {} $('#msg').textContent = 'Password salah. Muat ulang halaman.'; return; }
+  const t = token();
+  const r = await fetch('/api/stats?days=' + $('#days').value, { headers: t ? { 'X-Admin-Token': t } : {} });
+  if (r.status === 401) {
+    let d = null; try { d = await r.json(); } catch (e) {}
+    const u = d && d.detail && d.detail.login_url;
+    if (u) { location.href = u; return; }  // SSO: masuk lewat web utama
+    const p = (prompt('Token admin (mode lokal tanpa SSO):') || '').trim();
+    try { p ? sessionStorage.setItem('tk-admin', p) : sessionStorage.removeItem('tk-admin'); } catch (e) {}
+    if (p) return load();
+    $('#msg').textContent = 'Token admin dibutuhkan.'; return;
+  }
   if (!r.ok) { $('#msg').textContent = 'Gagal memuat (HTTP ' + r.status + ').'; return; }
   const d = await r.json();
   $('#msg').hidden = true; $('#content').hidden = false;
+  loadDocs();
   const fbTot = d.feedback.up + d.feedback.down;
   $('#cards').innerHTML = [
     ['Total pertanyaan', d.total],
@@ -2573,6 +2752,55 @@ async function load() {
     ['Error', errs ? '<span class="err">' + esc(errs) + '</span>' : '<span class="ok">tidak ada</span>'],
   ].map(([k, v]) => '<tr><td>' + k + '</td><td>' + v + '</td></tr>'), '');
 }
+// ---------- dokumen RAG (CRUD) ----------
+const authHeaders = () => { const t = token(); return t ? { 'X-Admin-Token': t } : {}; };
+const size = (b) => b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
+async function loadDocs() {
+  const r = await fetch('/api/docs?limit=1', { headers: authHeaders(), cache: 'no-store' });
+  if (!r.ok) { $('#docState').textContent = '(gagal memuat: HTTP ' + r.status + ')'; return null; }
+  const d = await r.json();
+  $('#docState').textContent = '· ' + (d.state === 'indexing' ? 'sedang mengindeks…' : d.files.length + ' file, ' + d.chunks + ' potongan');
+  rows($('#docs'), d.file_info.map((f) => '<tr><td>' + esc(f.name) + '</td><td class="n" style="width:80px">' + size(f.size) +
+    '</td><td style="width:130px"><small>' + esc(f.modified.replace('T', ' ')) + '</small></td>' +
+    '<td style="width:150px;text-align:right;white-space:nowrap"><button data-dl="' + esc(f.name) + '">Unduh</button> ' +
+    '<button data-del="' + esc(f.name) + '">Hapus</button></td></tr>'), 'Belum ada dokumen.');
+  return d;
+}
+async function untilIndexed() {  // /api/health: status index tanpa membaca Firestore
+  for (let i = 0; i < 300; i++) {
+    const h = await fetch('/api/health', { cache: 'no-store' }).then((r) => r.json()).catch(() => ({}));
+    if (h.index !== 'indexing') break;
+    await new Promise((res) => setTimeout(res, 2000));
+  }
+  await loadDocs();
+}
+async function docRequest(url, opts, okMsg) {
+  const r = await fetch(url, { ...opts, headers: authHeaders() });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { alert('Gagal: ' + ((typeof d.detail === 'string' ? d.detail : d.detail && d.detail.message) || 'HTTP ' + r.status)); return; }
+  $('#docState').textContent = '· ' + okMsg;
+  await untilIndexed();
+}
+$('#docUp').onclick = () => $('#docFile').click();
+$('#docFile').onchange = async (e) => {
+  const files = Array.from(e.target.files); e.target.value = '';
+  if (!files.length) return;
+  const fd = new FormData(); files.forEach((f) => fd.append('files', f));
+  await docRequest('/api/upload', { method: 'POST', body: fd }, 'mengunggah dan mengindeks…');
+};
+$('#docs').onclick = async (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.del) {
+    if (!confirm('Hapus "' + b.dataset.del + '" dari basis pengetahuan? File dipindah ke arsip.')) return;
+    await docRequest('/api/docs/' + encodeURIComponent(b.dataset.del), { method: 'DELETE' }, 'menghapus dan mengindeks ulang…');
+  } else if (b.dataset.dl) {
+    const r = await fetch('/api/docs/' + encodeURIComponent(b.dataset.dl), { headers: authHeaders() });
+    if (!r.ok) { alert('Gagal mengunduh (HTTP ' + r.status + ').'); return; }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(await r.blob()); a.download = b.dataset.dl;
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+};
+
 $('#reload').onclick = load; $('#days').onchange = load;
 $('#logout').onclick = () => { try { sessionStorage.removeItem('tk-admin'); } catch (e) {} location.reload(); };
 load().catch(() => { $('#msg').textContent = 'Server tidak bisa dihubungi.'; });
@@ -2592,4 +2820,5 @@ if __name__ == "__main__":
     print(f"\n>> Buka http://localhost:{port}\n")
     # HOST=0.0.0.0 hanya di belakang firewall/reverse proxy. Pakai 1 worker: cache, rate limit, index ada di memori.
     uvicorn.run(app, host=os.getenv("HOST", "127.0.0.1"), port=port,
-                proxy_headers=os.getenv("TRUST_PROXY", "0") == "1", timeout_graceful_shutdown=10)
+                proxy_headers=os.getenv("TRUST_PROXY", "0") == "1", timeout_graceful_shutdown=10,
+                forwarded_allow_ips="*" if os.getenv("TRUST_PROXY", "0") == "1" else None)

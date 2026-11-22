@@ -2,13 +2,16 @@
 security.py — Hardening Phase 1 untuk app.py (letakkan di folder yang sama dengan app.py)
 
 Isi:
-  - require_admin : proteksi endpoint admin dengan header X-Admin-Token
+  - current_user  : SSO lewat API backend utama (AUTH_VERIFY_URL), cache 60 detik
+  - require_admin : endpoint admin: header X-Admin-Token (server-ke-server) ATAU pengguna SSO ber-role admin
   - RateLimiter   : pembatas request sederhana (in-memory, sliding window), tanpa dependency baru
   - save_document : simpan file upload dengan aman (nama dibersihkan, versi lama diarsipkan, tulis atomik)
 
 .env yang dibutuhkan:
   ADMIN_TOKEN=isi_password_panjang_acak
   TRUST_PROXY=0        # ganti 1 hanya jika app berada di belakang reverse proxy (Nginx/Caddy)
+  AUTH_VERIFY_URL=https://<backend>/api/auth/me   # kosong = SSO mati (mode lokal/dev, chat publik)
+  MAIN_WEB_LOGIN_URL=https://<web-utama>/login    # tujuan redirect bila sesi tidak valid (?redirect=<url>)
 
 Buat token acak:
   python -c "import secrets; print(secrets.token_urlsafe(24))"
@@ -16,6 +19,7 @@ Buat token acak:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -25,6 +29,9 @@ import time
 from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request as UrlRequest, urlopen
 
 from dotenv import load_dotenv
 from fastapi import Header, HTTPException, Request
@@ -33,20 +40,100 @@ load_dotenv()  # pastikan .env sudah terbaca sebelum ADMIN_TOKEN dibaca di bawah
 
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 TRUST_PROXY = os.getenv("TRUST_PROXY", "0") == "1"
+AUTH_VERIFY_URL = os.getenv("AUTH_VERIFY_URL", "").strip()
+MAIN_WEB_LOGIN_URL = os.getenv("MAIN_WEB_LOGIN_URL", "").strip()
+if "<" in AUTH_VERIFY_URL + MAIN_WEB_LOGIN_URL:  # placeholder .env.example tersalin apa adanya
+    print("[!] AUTH_VERIFY_URL / MAIN_WEB_LOGIN_URL masih berisi contoh <...>; SSO dimatikan.")
+    AUTH_VERIFY_URL = MAIN_WEB_LOGIN_URL = ""
+SESSION_COOKIE = "kb_session"
+STATE_COOKIE = "kb_sso_state"  # nilai acak sebelum ke login; token yang kembali wajib membawa state yang sama
+AUTH_CACHE_TTL = 60.0
+
+
+# ------------------------------------------------------------
+# SSO lewat backend utama
+# ------------------------------------------------------------
+_auth_cache: dict[str, tuple[float, dict | None]] = {}
+_auth_lock = threading.Lock()
+
+
+def _fetch_session(token: str) -> dict | None:
+    """GET AUTH_VERIFY_URL dengan Bearer token. None = token tidak valid/kedaluwarsa/dicabut/belum diverifikasi."""
+    req = UrlRequest(AUTH_VERIFY_URL, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+    try:
+        with urlopen(req, timeout=5) as r:
+            body = json.loads(r.read().decode("utf-8"))
+    except HTTPError as e:
+        if e.code in (401, 403, 404):
+            return None
+        raise HTTPException(status_code=503, detail="Layanan login sedang bermasalah. Coba lagi sebentar.")
+    except (URLError, TimeoutError, ValueError):
+        raise HTTPException(status_code=503, detail="Layanan login tidak bisa dihubungi. Coba lagi sebentar.")
+    data = body.get("data", body) if isinstance(body, dict) else {}
+    user, profile = data.get("user") or {}, data.get("profile") or {}
+    if not user.get("is_verified"):
+        return None
+    return {"profile_id": profile.get("profile_id") or user.get("user_id"), "role": user.get("role", ""),
+            "rooms": sorted({c["room_id"] for c in data.get("children") or [] if c.get("room_id")})}
+
+
+def verify_token(token: str) -> dict | None:
+    """Hasil validasi di-cache maksimal 60 detik (token dicabut tetap ditolak paling lambat 60 detik kemudian)."""
+    now = time.monotonic()
+    with _auth_lock:
+        hit = _auth_cache.get(token)
+        if hit and now - hit[0] < AUTH_CACHE_TTL:
+            return hit[1]
+    user = _fetch_session(token)  # error jaringan (503) tidak di-cache
+    with _auth_lock:
+        if len(_auth_cache) > 2000:
+            _auth_cache.clear()
+        _auth_cache[token] = (now, user)
+    return user
+
+
+def login_url(return_to: str, state: str) -> str:
+    """Web utama harus kembali ke <redirect>?token=<jwt>&state=<state> (state diteruskan apa adanya)."""
+    if not MAIN_WEB_LOGIN_URL:
+        return ""
+    return f"{MAIN_WEB_LOGIN_URL}?redirect={quote(return_to, safe='')}&state={quote(state, safe='')}"
+
+
+def request_token(request: Request) -> str:
+    auth = request.headers.get("authorization", "")
+    return auth[7:].strip() if auth.lower().startswith("bearer ") else request.cookies.get(SESSION_COOKIE, "")
+
+
+def current_user(request: Request) -> dict | None:
+    """Dependency: pengguna SSO (disimpan di request.state.user). SSO mati = None (mode lokal).
+    Token tidak ada/tidak valid = 401 dengan login_url supaya UI bisa mengarahkan ke web utama."""
+    if not AUTH_VERIFY_URL:
+        return None
+    token = request_token(request)
+    user = verify_token(token) if token else None
+    if user is None:
+        raise HTTPException(status_code=401, detail={
+            "message": "Sesi tidak valid atau kedaluwarsa. Silakan masuk lewat web sekolah.",
+            "login_url": str(request.base_url)})  # halaman chat yang mengurus redirect + state
+    request.state.user = user
+    return user
 
 
 # ------------------------------------------------------------
 # Autentikasi admin
 # ------------------------------------------------------------
-def require_admin(x_admin_token: str = Header(default="")) -> None:
-    """Dependency FastAPI. Fail-closed: kalau ADMIN_TOKEN belum diset, fitur admin mati."""
+def require_admin(request: Request, x_admin_token: str = Header(default="")) -> None:
+    """Dependency FastAPI. X-Admin-Token = jalur server-ke-server (backend utama); UI admin memakai SSO role admin.
+    Fail-closed: tanpa ADMIN_TOKEN dan tanpa SSO, fitur admin mati."""
+    if x_admin_token and ADMIN_TOKEN and secrets.compare_digest(x_admin_token.encode(), ADMIN_TOKEN.encode()):
+        return
+    if AUTH_VERIFY_URL and not x_admin_token:
+        if current_user(request)["role"] != "admin":
+            raise HTTPException(status_code=403, detail="Fitur ini hanya untuk admin.")
+        return
     if not ADMIN_TOKEN:
-        raise HTTPException(
-            status_code=503,
-            detail="Fitur admin nonaktif: ADMIN_TOKEN belum diatur di file .env.",
-        )
-    if not secrets.compare_digest(x_admin_token.encode(), ADMIN_TOKEN.encode()):
-        raise HTTPException(status_code=401, detail="Password admin salah.")
+        raise HTTPException(status_code=503, detail="Fitur admin nonaktif: ADMIN_TOKEN belum diatur di file .env.")
+    raise HTTPException(status_code=401, detail="Token admin salah.")
 
 
 # ------------------------------------------------------------
@@ -72,7 +159,8 @@ class RateLimiter:
         self._lock = threading.Lock()
 
     def __call__(self, request: Request) -> None:
-        key = client_ip(request) if self.per_ip else "global"
+        user = getattr(request.state, "user", None)  # SSO: batas per pengguna, bukan per IP server backend
+        key = ("u:" + user["profile_id"] if user else client_ip(request)) if self.per_ip else "global"
         now = time.monotonic()
         with self._lock:
             q = self._hits[key]
@@ -138,7 +226,7 @@ def save_document(data: bytes, filename: str | None, docs_dir: Path, archive_dir
     replaced = target.exists()
     if replaced:
         archive_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        stamp = f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"  # acak: nama sama dalam satu unggahan
         shutil.move(str(target), str(archive_dir / f"{target.stem}.{stamp}{target.suffix}"))
 
     tmp = target.with_name(target.name + ".tmp")  # ekstensi .tmp tidak ikut di-index
