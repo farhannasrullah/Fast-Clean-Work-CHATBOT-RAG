@@ -46,26 +46,30 @@ def client():
     global _db
     if _db is not None:
         return _db
-    path = os.getenv("FIREBASE_CREDENTIALS", "").strip()
-    project = os.getenv("FIREBASE_PROJECT_ID", "").strip()
-    if not (path or project):
+    if not (os.getenv("FIREBASE_CREDENTIALS", "").strip() or os.getenv("FIREBASE_PROJECT_ID", "").strip()):
         return None
     with _lock:
         if _db is None:
-            import firebase_admin
-            from firebase_admin import credentials, firestore
-
-            if path:
-                cred = credentials.Certificate(path)
-            else:
-                cred = credentials.Certificate({
-                    "type": "service_account", "project_id": project,
-                    "client_email": os.getenv("FIREBASE_CLIENT_EMAIL", ""),
-                    "private_key": os.getenv("FIREBASE_PRIVATE_KEY", "").replace("\\n", "\n"),
-                    "token_uri": "https://oauth2.googleapis.com/token"})
-            app = firebase_admin.initialize_app(cred, name="chatbot")
-            _db = firestore.client(app)
+            _db = connect("", "chatbot")
     return _db
+
+
+def connect(prefix: str, app_name: str):
+    """Klien Firestore dari env <prefix>FIREBASE_*. app_name memisahkan beberapa proyek dalam satu proses."""
+    import firebase_admin
+    from firebase_admin import credentials, firestore
+
+    try:
+        app = firebase_admin.get_app(app_name)
+    except ValueError:
+        path = os.getenv(f"{prefix}FIREBASE_CREDENTIALS", "").strip()
+        cred = credentials.Certificate(path or {
+            "type": "service_account", "project_id": os.getenv(f"{prefix}FIREBASE_PROJECT_ID", "").strip(),
+            "client_email": os.getenv(f"{prefix}FIREBASE_CLIENT_EMAIL", ""),
+            "private_key": os.getenv(f"{prefix}FIREBASE_PRIVATE_KEY", "").replace("\\n", "\n"),
+            "token_uri": "https://oauth2.googleapis.com/token"})
+        app = firebase_admin.initialize_app(cred, name=app_name)
+    return firestore.client(app)
 
 
 def _safe(event: str, fn, default=None):

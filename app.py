@@ -53,9 +53,10 @@ from fastembed import TextEmbedding
 
 load_dotenv()  # harus sebelum modul lokal (mereka membaca env)
 
+import attendance
 import firestore_store as fs
-from security import (AUTH_VERIFY_URL, IMAGE_EXT, SESSION_COOKIE, STATE_COOKIE, SUPPORTED_EXT, RateLimiter, current_user,
-                      login_url, require_admin, save_document, verify_token)
+from security import (AUTH_VERIFY_URL, IMAGE_EXT, SESSION_COOKIE, STATE_COOKIE, SUPPORTED_EXT, RateLimiter, chat_user,
+                      current_user, is_anonymous, login_url, request_token, require_admin, save_document, verify_token)
 from ops import (LOG_QUESTIONS, FeedbackStore, IndexStatus, clip_q, compute_stats, friendly_error,
                  log_event, setup_logging)
 from rag_quality import (_MARK_RE, BM25, CHUNKER_VERSION, hybrid_rank, is_critical, load_reranker, ocr_pages,
@@ -1460,7 +1461,7 @@ def parse_chat(req: ChatRequest) -> tuple[str, str, list[dict]]:
     message = req.message.strip()
     if not message:
         raise HTTPException(status_code=400, detail="Pesan kosong.")
-    return uuid.uuid4().hex[:8], message, parse_history(req.history)
+    return uuid.uuid4().hex[:8], message, attendance.scrub(parse_history(req.history))
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -1507,6 +1508,8 @@ def _page_guard(request: Request, token: str, state: str, admin: bool = False):
         resp.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", secure=request.url.scheme == "https")
         resp.delete_cookie(STATE_COOKIE)
         return resp
+    if not admin and is_anonymous(request) and "masuk" not in request.query_params:
+        return None  # publik; /?masuk=1 memaksa login
     try:
         user = current_user(request)
     except HTTPException as e:
@@ -1524,7 +1527,7 @@ def home(request: Request, token: str = Query("", max_length=4096), state: str =
         return resp
     resp = HTMLResponse(HTML_PAGE.replace("__SCRIPTS__", _script_tags())
                         .replace("__BOT__", BOT_NAME).replace("__SCHOOL__", SCHOOL_NAME))
-    if not AUTH_VERIFY_URL and not _VISITOR_RE.fullmatch(request.cookies.get(VISITOR_COOKIE, "")):
+    if (not AUTH_VERIFY_URL or is_anonymous(request)) and not _VISITOR_RE.fullmatch(request.cookies.get(VISITOR_COOKIE, "")):
         resp.set_cookie(VISITOR_COOKIE, uuid.uuid4().hex, httponly=True, samesite="lax",
                         max_age=fs.RETENTION_DAYS * 86400, secure=request.url.scheme == "https")
     return resp
@@ -1636,7 +1639,7 @@ def upload(request: Request, files: list[UploadFile] = File(...)):
             _upload_lock.release()
 
 
-@app.post("/api/feedback", dependencies=[Depends(current_user), Depends(feedback_per_ip), Depends(feedback_global)])
+@app.post("/api/feedback", dependencies=[Depends(chat_user), Depends(feedback_per_ip), Depends(feedback_global)])
 def feedback(req: FeedbackRequest, request: Request):
     user = chat_identity(request)
     feedback_store.add({
@@ -1669,7 +1672,7 @@ def debug_search(q: str = Query(..., max_length=500), k: int = Query(8, ge=1, le
     return [{"score": round(s, 3), "source": c.source, "page": c.page, "text": c.text} for c, s in res]
 
 
-CHAT_DEPS = [Depends(current_user), Depends(chat_per_ip), Depends(chat_global)]  # urutan penting: user dulu
+CHAT_DEPS = [Depends(chat_user), Depends(chat_per_ip), Depends(chat_global)]  # urutan penting: user dulu
 
 
 _fs_bg = ThreadPoolExecutor(max_workers=1, thread_name_prefix="firestore")  # FIFO: urutan log terjaga
@@ -1694,7 +1697,7 @@ def _log_chat(request: Request, message: str, answer: str, rid: str, conversatio
 
 
 @app.get("/api/chat/history")
-def chat_history(request: Request, _=Depends(current_user)):
+def chat_history(request: Request, _=Depends(chat_user)):
     """Riwayat milik pengguna yang sedang masuk (CBAC: tidak bisa membaca milik orang lain)."""
     user = chat_identity(request)
     return fs.chat_history(user["profile_id"]) if user else []
@@ -1702,17 +1705,24 @@ def chat_history(request: Request, _=Depends(current_user)):
 
 @app.delete("/api/chat/history")
 def delete_chat_history(request: Request, conversation_id: str | None = Query(None, max_length=64),
-                        _=Depends(current_user)):
+                        _=Depends(chat_user)):
     """Hapus manual: satu percakapan (conversation_id) atau seluruh riwayat milik pengguna."""
     user = chat_identity(request)
     return {"deleted": fs.delete_history(user["profile_id"], conversation_id) if user else 0}
+
+
+def _attendance_reply(request: Request, message: str, history: list[HistoryItem]) -> dict | None:
+    """Pertanyaan presensi dijawab dari data sesuai peran, sebelum cache/LLM. None = lanjut ke RAG."""
+    text = attendance.reply(message, getattr(request.state, "user", None), request_token(request),
+                            history=parse_history(history))  # riwayat utuh: yang ke LLM sudah dibersihkan
+    return plain_reply(text, sources=[]) if text else None
 
 
 @app.post("/api/chat", dependencies=CHAT_DEPS)
 def chat(req: ChatRequest, request: Request):
     rid, message, history = parse_chat(req)
     try:
-        result = bot.answer(message, history, rid=rid)
+        result = _attendance_reply(request, message, req.history) or bot.answer(message, history, rid=rid)
     except Exception as e:
         status, msg = friendly_error(e)
         log_event("chat_error", level="error", rid=rid, status=status, error=type(e).__name__,
@@ -1734,7 +1744,9 @@ def chat_stream(req: ChatRequest, request: Request):
 
     def gen():
         try:
-            for ev in bot.answer_stream(message, history, rid=rid):
+            reply = _attendance_reply(request, message, req.history)
+            events = [{"type": "final", **reply}] if reply else bot.answer_stream(message, history, rid=rid)
+            for ev in events:
                 kind = ev.pop("type")
                 if kind == "final":
                     ev["rid"] = rid

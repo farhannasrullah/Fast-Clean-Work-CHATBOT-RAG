@@ -344,7 +344,8 @@ def test_fetch_session_parses_backend_response(monkeypatch):
                                     "profile": {"profile_id": "p1"},
                                     "children": [{"room_id": "room-kelas-a"}, {"room_id": "room-kelas-a"}]}}
     reply(ok)
-    assert security._fetch_session("tok") == {"profile_id": "p1", "role": "parent_tk_a", "rooms": ["room-kelas-a"]}
+    assert security._fetch_session("tok") == {"profile_id": "p1", "role": "parent_tk_a", "rooms": ["room-kelas-a"],
+                                              "children": []}
     ok["data"]["user"]["is_verified"] = False
     reply(ok)
     assert security._fetch_session("tok") is None                       # akun belum diverifikasi admin

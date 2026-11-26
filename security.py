@@ -45,6 +45,7 @@ MAIN_WEB_LOGIN_URL = os.getenv("MAIN_WEB_LOGIN_URL", "").strip()
 if "<" in AUTH_VERIFY_URL + MAIN_WEB_LOGIN_URL:  # placeholder .env.example tersalin apa adanya
     print("[!] AUTH_VERIFY_URL / MAIN_WEB_LOGIN_URL masih berisi contoh <...>; SSO dimatikan.")
     AUTH_VERIFY_URL = MAIN_WEB_LOGIN_URL = ""
+PUBLIC_CHAT = os.getenv("PUBLIC_CHAT", "0") == "1"  # 1 = tanpa login boleh tanya dokumen, tanpa data presensi
 SESSION_COOKIE = "kb_session"
 STATE_COOKIE = "kb_sso_state"  # nilai acak sebelum ke login; token yang kembali wajib membawa state yang sama
 AUTH_CACHE_TTL = 60.0
@@ -74,7 +75,9 @@ def _fetch_session(token: str) -> dict | None:
     if not user.get("is_verified"):
         return None
     return {"profile_id": profile.get("profile_id") or user.get("user_id"), "role": user.get("role", ""),
-            "rooms": sorted({c["room_id"] for c in data.get("children") or [] if c.get("room_id")})}
+            "rooms": sorted({c["room_id"] for c in data.get("children") or [] if c.get("room_id")}),
+            "children": [{"ids": ids, "name": c.get("child_name", "")} for c in data.get("children") or []
+                         if (ids := [str(c[k]) for k in ("child_id", "nis") if c.get(k)])]}
 
 
 def verify_token(token: str) -> dict | None:
@@ -117,6 +120,16 @@ def current_user(request: Request) -> dict | None:
             "login_url": str(request.base_url)})  # halaman chat yang mengurus redirect + state
     request.state.user = user
     return user
+
+
+def is_anonymous(request: Request) -> bool:
+    """Chat publik diizinkan dan pengunjung ini tidak membawa token sama sekali."""
+    return PUBLIC_CHAT and not request_token(request)
+
+
+def chat_user(request: Request) -> dict | None:
+    """Seperti current_user, tetapi publik boleh lewat. Token yang salah/kedaluwarsa tetap 401."""
+    return None if is_anonymous(request) else current_user(request)
 
 
 # ------------------------------------------------------------
