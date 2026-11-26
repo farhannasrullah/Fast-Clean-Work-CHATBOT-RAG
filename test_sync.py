@@ -1,6 +1,7 @@
 """Test skenario C500 untuk sinkronisasi (SSO, data A2, chat_logs, feedback, rate limit, prompt guard).
 Firestore memakai FakeFirestore di memori; tidak ada penulisan ke Firebase sungguhan. Jalankan: pytest"""
 
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -355,3 +356,33 @@ def test_fetch_session_parses_backend_response(monkeypatch):
     with pytest.raises(HTTPException) as e:
         security._fetch_session("tok")
     assert e.value.status_code == 503                                   # backend mati: bukan 401
+
+
+# ---------------- unggah ?sync=1 dari backend utama: balas setelah index selesai ----------------
+@pytest.mark.parametrize("fails, code", [(False, 200), (True, 500)])
+def test_upload_sync_waits_for_index(monkeypatch, db, tmp_path, fails, code):
+    monkeypatch.setattr(security, "ADMIN_TOKEN", "rahasia-panjang")
+    cfg = SimpleNamespace(docs_dir=tmp_path / "docs", archive_dir=tmp_path / "arsip", max_upload_files=5)
+    monkeypatch.setattr(app_mod, "bot", SimpleNamespace(cfg=cfg, store=SimpleNamespace(chunks=[])))
+
+    def slow_index(force=False):
+        time.sleep(0.2)
+        if fails:
+            app_mod.index_status.fail("rusak")
+            raise RuntimeError("rusak")
+        app_mod.index_status.done(1)
+    monkeypatch.setattr(app_mod, "reindex", slow_index)
+    send = lambda name: client.post("/api/upload?sync=1", headers={"x-admin-token": "rahasia-panjang"},
+                                    files={"files": (name, b"jadwal kegiatan", "text/plain")})
+    first, second = send("a.txt"), send("b.txt")            # berurutan seperti sinkron backend: tidak boleh 409
+    assert (first.status_code, second.status_code) == (code, code)
+    assert first.json()["indexing"] is False and first.json()["saved"] == ["a.txt"]
+    app_mod._upload_lock.acquire(timeout=5), app_mod._upload_lock.release()
+    monkeypatch.setattr(app_mod, "UPLOAD_SYNC_WAIT", 0.01)  # index melewati batas tunggu: 202, jalan terus
+    late = send("c.txt")
+    assert late.status_code == 202 and late.json()["indexing"] is True
+    app_mod._upload_lock.acquire(timeout=5), app_mod._upload_lock.release()
+    plain = client.post("/api/upload", headers={"x-admin-token": "rahasia-panjang"},     # UI admin: tetap langsung 202
+                        files={"files": ("d.txt", b"jadwal", "text/plain")})
+    assert plain.status_code == 202 and plain.json()["indexing"] is True
+    app_mod._upload_lock.acquire(timeout=5), app_mod._upload_lock.release()

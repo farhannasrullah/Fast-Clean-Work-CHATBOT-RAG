@@ -1274,6 +1274,7 @@ setup_logging(LOG_DIR)
 index_status = IndexStatus()
 feedback_store = fs.FirestoreFeedback(FeedbackStore(LOG_DIR / "feedback.jsonl"))  # jsonl = buffer offline
 _upload_lock = threading.Lock()  # satu proses unggah + index sekali jalan
+UPLOAD_SYNC_WAIT = 40            # detik; di bawah timeout unggah backend utama (45 dtk), lewat itu balas 202
 
 
 def reindex(force: bool = False) -> None:
@@ -1594,7 +1595,7 @@ def health():
 
 
 @app.post("/api/upload", dependencies=[Depends(admin_per_ip), Depends(require_admin)])
-def upload(request: Request, files: list[UploadFile] = File(...)):
+def upload(request: Request, files: list[UploadFile] = File(...), sync: bool = False):
     cfg = bot.cfg
     if len(files) > cfg.max_upload_files:
         raise HTTPException(status_code=400, detail=f"Maksimal {cfg.max_upload_files} file sekali unggah.")
@@ -1629,11 +1630,16 @@ def upload(request: Request, files: list[UploadFile] = File(...)):
 
         index_status.start()
         user = getattr(request.state, "user", None)
-        threading.Thread(target=_reindex_bg, args=(saved, replaced, user["profile_id"] if user else "backend"),
-                         daemon=True, name="reindex").start()
+        worker = threading.Thread(target=_reindex_bg, args=(saved, replaced, user["profile_id"] if user else "backend"),
+                                  daemon=True, name="reindex")
+        worker.start()
         started = True
-        return JSONResponse({"saved": saved, "replaced": replaced, "skipped": skipped, "indexing": True},
-                            status_code=202)
+        if sync:  # backend utama: unggah berurutan tidak boleh 409 karena index sebelumnya masih jalan
+            worker.join(UPLOAD_SYNC_WAIT)
+        indexing = not sync or worker.is_alive()
+        failed = sync and not indexing and index_status.snapshot()["state"] == "error"
+        return JSONResponse({"saved": saved, "replaced": replaced, "skipped": skipped, "indexing": indexing},
+                            status_code=500 if failed else 200 if sync and not indexing else 202)
     finally:
         if not started:
             _upload_lock.release()

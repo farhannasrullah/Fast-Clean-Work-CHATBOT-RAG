@@ -1,0 +1,82 @@
+# Kontrak Integrasi: Web Utama, Chatbot, Presensi Wajah
+
+Acuan sisi web utama: `origin/main`, `backend/src/services/aiMicroservices.gateway.ts` (diperiksa 26 November 2026).
+Belum diuji terhadap server yang benar-benar berjalan.
+
+```
+Web utama (backend) --x-admin-token--> Chatbot   lokal :8000
+        |  '------------X-Pin--------> Presensi  lokal :8001
+        <--- GET /api/auth/me (cek token pengguna) --- keduanya
+Chatbot --- baca presensi ---> backend /api/attendance dan/atau Firestore presensi
+```
+
+Tiap layanan berdiri sendiri dan hanya berkomunikasi lewat HTTP (kecuali baca Firestore presensi di atas).
+
+## 1. Variabel environment yang harus berpasangan
+
+| Web utama (backend) | Chatbot | Presensi wajah |
+|---|---|---|
+| `FAST_RAG_URL` | alamat chatbot | – |
+| `FAST_RAG_ADMIN_TOKEN` | `ADMIN_TOKEN` (nilai sama) | – |
+| `FAST_FACE_API_URL` | – | alamat presensi |
+| `FAST_FACE_ADMIN_PIN` | – | `ADMIN_PIN` (nilai sama) |
+| URL publik `/api/auth/me` | `AUTH_VERIFY_URL` | `AUTH_VERIFY_URL` |
+| URL halaman login web | `MAIN_WEB_LOGIN_URL` | `MAIN_WEB_LOGIN_URL` |
+| URL publik `/api/attendance` | `ATTENDANCE_API_URL` (opsional) | – |
+
+Lokal: jalankan presensi dengan `python dashboard.py --port 8001` (bawaannya 8000, bentrok dengan chatbot).
+Presensi tidak membaca file `.env` sendiri; isi variabelnya di shell atau di panel hosting.
+
+## 2. Endpoint chatbot
+
+| Endpoint | Auth | Balasan |
+|---|---|---|
+| `GET /api/health` | – | `{status, index, firestore, chunks}`; 503 bila rusak |
+| `GET /api/docs?limit=200&days=7` | `x-admin-token` | `{files[], file_info[{name,size,modified}], chunks, state, chat_logs[], stats}` |
+| `GET /api/docs/{nama}` | `x-admin-token` | file asli |
+| `POST /api/upload` (multipart `files`) | `x-admin-token` | 202 `{saved[], replaced[], skipped[], indexing:true}` |
+| `POST /api/upload?sync=1` | `x-admin-token` | menunggu index maks 40 dtk: 200 `indexing:false` (selesai), 202 `indexing:true` (belum selesai), 500 (index gagal) |
+| `DELETE /api/docs/{nama}` | `x-admin-token` | 202 `{deleted, indexing:true}`; file dipindah ke arsip |
+| `POST /api/chat` | lihat bagian 4 | `{answer, sources[], escalate, wa_url, rid, ...}` |
+| `POST /api/chat/stream` | sama | SSE: `meta`, `delta`, `final`, `error` |
+
+Isi `chat_logs[]`: `chat_id, profile_id, room_id, category, user_query, ai_response, timestamp, conversation_id, rid`.
+
+Batas per IP: `/api/docs` 60/menit; unggah dan hapus 10/menit (berlaku juga untuk backend, jadi sinkron lebih dari
+10 file sekaligus akan kena 429); chat 15/menit per pengguna. Unggah atau hapus saat index berjalan dibalas 409.
+
+## 3. Endpoint presensi wajah
+
+| Endpoint | Auth | Balasan |
+|---|---|---|
+| `GET /healthz` | – | health check hosting |
+| `GET /api/info` | – | status PIN, mode edit, CCTV (dipakai gateway sebagai health) |
+| `GET /api/data?date=YYYY-MM-DD&kelas=TK-A` | `X-Pin` atau Bearer SSO | `{date, kelas, registered, present[{nama,jam,status,pulang,peran,...}], late, absent[], pct, trend[], work_days, recap[], updated}` |
+| `POST /api/attendance/koreksi` | PIN, atau SSO admin/guru kelasnya | body `{tanggal, nama, status: HADIR\|TERLAMBAT\|IZIN\|MENUNGGU, alasan}` |
+| `POST /api/guru/sync` | `Authorization: Bearer <GURU_SYNC_TOKEN>` (min. 16 karakter) | body `{akun: [...], replace: false}`; bentuk akun lihat `akun.py` di repo presensi |
+
+## 4. Login (SSO)
+
+1. Layanan AI mengarahkan ke `<MAIN_WEB_LOGIN_URL>?redirect=<url-kembali>&state=<acak>`.
+2. Setelah login, web utama mengarahkan ke `<url-kembali>?token=<jwt>&state=<sama>`.
+3. Layanan AI memanggil `GET AUTH_VERIFY_URL` dengan `Authorization: Bearer <jwt>` dan mengharapkan
+   `{success, data: {user: {user_id, role, is_verified}, profile: {profile_id}, children: [{room_id}]}}`.
+
+Web utama harus memeriksa bahwa `redirect` termasuk daftar alamat layanan AI sebelum menempelkan token.
+
+`/api/chat` saat SSO aktif:
+- Dengan `Authorization: Bearer <token pengguna>`: riwayat dan batas 15/menit per pengguna (disarankan).
+- Tanpa token: ditolak 401, kecuali chatbot diisi `PUBLIC_CHAT=1`. Dalam mode itu semua pengguna web utama berbagi
+  satu batas 15/menit (satu IP backend) dan tidak mendapat data presensi.
+
+## 5. Yang perlu dikerjakan di web utama (Putra)
+
+- [ ] `ragChatbot.service.ts`: kirim `x-admin-token` pada dua panggilan `GET /api/docs` (sekarang 401).
+- [ ] `ragChatbot.service.ts`: teruskan token pengguna ke `POST /api/chat`.
+- [ ] Halaman login: dukung `redirect` + `state` (bagian 4) **sebelum** `AUTH_VERIFY_URL` diisi di layanan AI.
+- [ ] Sediakan endpoint penerima profil dari presensi (`PROFILE_SYNC_URL`); `/api/profile/{id}` belum ada.
+- [ ] Bila akun guru mau disinkron: panggil `POST /api/guru/sync`.
+- [ ] Konfirmasi `room_id` TK-A dan TK-B (`ROOM_TK_A`, `ROOM_TK_B` di presensi).
+
+Belum didukung chatbot: field `no_docs` pada respons `/api/chat` yang dibaca backend (sinkron otomatis dokumen lokal
+tidak pernah terpicu).
