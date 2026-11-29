@@ -341,12 +341,15 @@ def test_fetch_session_parses_backend_response(monkeypatch):
             return io.BytesIO(_json.dumps(body).encode())
         monkeypatch.setattr(security, "urlopen", fake)
 
-    ok = {"success": True, "data": {"user": {"user_id": "u1", "role": "parent_tk_a", "is_verified": True},
+    ok = {"success": True, "data": {"user": {"user_id": "u1", "role": "parent_tk_a", "is_verified": True, "email": "a@x.test"},
                                     "profile": {"profile_id": "p1"},
                                     "children": [{"room_id": "room-kelas-a"}, {"room_id": "room-kelas-a"}]}}
     reply(ok)
     assert security._fetch_session("tok") == {"profile_id": "p1", "role": "parent_tk_a", "rooms": ["room-kelas-a"],
-                                              "children": []}
+                                              "children": [], "name": "a@x.test"}       # tanpa nama: pakai email
+    ok["data"]["profile"]["full_name"] = "Ibu Sari"
+    reply(ok)
+    assert security._fetch_session("tok")["name"] == "Ibu Sari"
     ok["data"]["user"]["is_verified"] = False
     reply(ok)
     assert security._fetch_session("tok") is None                       # akun belum diverifikasi admin
@@ -386,3 +389,47 @@ def test_upload_sync_waits_for_index(monkeypatch, db, tmp_path, fails, code):
                         files={"files": ("d.txt", b"jadwal", "text/plain")})
     assert plain.status_code == 202 and plain.json()["indexing"] is True
     app_mod._upload_lock.acquire(timeout=5), app_mod._upload_lock.release()
+
+
+# ---------------- UI akun: siapa yang masuk, keluar, tamu ----------------
+def test_me_reports_logged_in_account_only_name_and_role(sso, monkeypatch):
+    monkeypatch.setattr(security, "_fetch_session", lambda t: {**WALI, "name": "Ibu Sari"})
+    r = client.get("/api/me", headers={"Authorization": "Bearer tok-wali"})
+    assert r.json() == {"sso": True, "user": {"name": "Ibu Sari", "role": "parent_tk_a"}}
+
+
+def test_me_guest_and_login_required_modes(sso, monkeypatch):
+    anon = TestClient(app_mod.app)
+    monkeypatch.setattr(security, "PUBLIC_CHAT", True)
+    assert anon.get("/api/me").json() == {"sso": True, "user": None}
+    monkeypatch.setattr(security, "PUBLIC_CHAT", False)
+    assert anon.get("/api/me").status_code == 401
+    monkeypatch.setattr(security, "AUTH_VERIFY_URL", "")
+    monkeypatch.setattr(app_mod, "AUTH_VERIFY_URL", "")
+    assert anon.get("/api/me").json() == {"sso": False, "user": None}
+
+
+@pytest.mark.parametrize("public, code", [(True, 303), (False, 200)])
+def test_logout_clears_session(sso, monkeypatch, public, code):
+    monkeypatch.setattr(security, "PUBLIC_CHAT", public)
+    own = TestClient(app_mod.app)
+    state = own.get("/?masuk=1", follow_redirects=False).cookies["kb_sso_state"]   # login sungguhan: cookie ber-domain
+    own.get(f"/?token=tok-wali&state={state}", follow_redirects=False)
+    assert own.cookies.get("kb_session") == "tok-wali"
+    r = own.post("/logout", follow_redirects=False)
+    assert r.status_code == code and 'kb_session=""' in r.headers["set-cookie"] and "Max-Age=0" in r.headers["set-cookie"]
+    assert own.cookies.get("kb_session") is None
+    if public:
+        assert r.headers["location"] == "/" and own.get("/api/me").json()["user"] is None   # lanjut sebagai tamu
+    else:
+        assert 'href="/"' in r.text and "keluar" in r.text                                    # tidak langsung masuk lagi
+
+
+def test_logout_from_other_site_is_rejected():
+    r = client.post("/logout", headers={"sec-fetch-site": "cross-site"}, follow_redirects=False)
+    assert r.status_code == 403 and "set-cookie" not in r.headers
+
+
+def test_chat_page_has_account_panel():
+    page = TestClient(app_mod.app).get("/").text
+    assert 'id="acct"' in page and 'action="/logout"' in page and "loadAccount()" in page

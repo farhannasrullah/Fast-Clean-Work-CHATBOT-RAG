@@ -55,6 +55,7 @@ load_dotenv()  # harus sebelum modul lokal (mereka membaca env)
 
 import attendance
 import firestore_store as fs
+import security
 from security import (AUTH_VERIFY_URL, IMAGE_EXT, SESSION_COOKIE, STATE_COOKIE, SUPPORTED_EXT, RateLimiter, chat_user,
                       current_user, is_anonymous, login_url, request_token, require_admin, save_document, verify_token)
 from ops import (LOG_QUESTIONS, FeedbackStore, IndexStatus, clip_q, compute_stats, friendly_error,
@@ -1541,6 +1542,28 @@ def admin_page(request: Request, token: str = Query("", max_length=4096), state:
     return ADMIN_PAGE.replace("__BOT__", BOT_NAME).replace("__SCHOOL__", SCHOOL_NAME)
 
 
+@app.get("/api/me")
+def me(user: dict | None = Depends(chat_user)):
+    """Untuk panel akun: hanya nama dan peran milik sesi ini. user null = tamu / mode lokal."""
+    return {"sso": bool(AUTH_VERIFY_URL),
+            "user": {"name": user.get("name", ""), "role": user["role"]} if user else None}
+
+
+@app.post("/logout")
+def logout(request: Request):
+    """Hapus sesi di chatbot ini saja; sesi di web utama tidak ikut keluar."""
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(status_code=403, detail="Permintaan keluar dari situs lain ditolak.")
+    # tanpa chat publik, "/" langsung ke web utama dan bisa masuk lagi otomatis: tampilkan halaman keluar dulu
+    resp = (RedirectResponse("/", status_code=303) if security.PUBLIC_CHAT or not AUTH_VERIFY_URL else HTMLResponse(
+        '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<title>Sudah keluar</title><body style="font-family:system-ui,sans-serif;max-width:26rem;margin:20vh auto;padding:0 1rem">'
+        '<h1>Anda sudah keluar</h1><p><a href="/">Masuk lagi</a></p>'
+        '<p>Untuk memakai akun lain, keluar juga dari web sekolah.</p>'))
+    resp.delete_cookie(SESSION_COOKIE)
+    return resp
+
+
 @app.get("/api/docs", dependencies=[Depends(docs_per_ip), Depends(require_admin)])
 def list_docs(limit: int = Query(200, ge=1, le=1000), days: int = Query(7, ge=1, le=90)):
     """Untuk backend utama (header x-admin-token): dokumen, chat_logs terbaru, dan statistik dasbor."""
@@ -1844,6 +1867,10 @@ svg { flex-shrink: 0; }
         cursor: pointer; font-size: 13px; color: var(--t2); text-decoration: none; text-align: left; transition: background .15s, color .15s; }
 .sbtn:hover { background: var(--hover); color: var(--text); }
 .status { font-size: 11px; color: var(--t3); padding: 6px 10px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.acct { border-bottom: 1px solid var(--b); margin-bottom: 6px; padding-bottom: 6px; }
+.acct .who { padding: 4px 10px; font-size: 13px; overflow-wrap: anywhere; }
+.acct .who small { display: block; font-size: 11px; color: var(--t3); }
+.acct [hidden] { display: none; }
 .scrim { display: none; }
 
 /* area utama */
@@ -2020,6 +2047,11 @@ details.srcs[open] summary { background: var(--hover); }
     <button class="new" id="newChat"><span class="plus"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></span>Percakapan baru</button>
     <nav class="convs" id="convList"></nav>
     <div class="side-foot">
+      <div class="acct" id="acct" hidden>
+        <div class="who"><b id="acctName"></b><small id="acctRole"></small></div>
+        <form method="post" action="/logout" id="logoutForm" hidden><button class="sbtn" type="submit">Keluar</button></form>
+        <a class="sbtn" id="loginLink" href="/?masuk=1" hidden>Masuk dengan akun sekolah</a>
+      </div>
       <button class="sbtn" id="upBtn" title="Unggah dokumen (.pdf, .docx, .xlsx, .pptx, .csv, .txt, .md, foto)"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 21h14"/></svg>Unggah dokumen</button>
       <a class="sbtn" href="/admin" target="_blank" rel="noopener"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg>Dokumen &amp; dasbor admin</a>
       <button class="sbtn" id="theme"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" fill="currentColor"/></svg><span id="themeLabel">Mode gelap</span></button>
@@ -2103,6 +2135,21 @@ function toLogin(r, d) {  // sesi SSO tidak valid: kembali ke web utama
   const u = d && d.detail && d.detail.login_url;
   if (r.status === 401 && u) { location.href = u; return true; }
   return false;
+}
+const ROLES = { admin: 'Admin', teacher: 'Guru' };
+async function loadAccount() {
+  try {
+    const r = await fetch('/api/me', { cache: 'no-store' });
+    const d = await r.json();
+    if (toLogin(r, d) || !r.ok) return;
+    const u = d.user;
+    $('#acctName').textContent = u ? u.name || 'Akun sekolah' : 'Tamu';
+    $('#acctRole').textContent = u ? ROLES[u.role] || (u.role.startsWith('parent') ? 'Wali murid' : u.role)
+                                   : d.sso ? 'Belum masuk' : 'Mode lokal tanpa login';
+    $('#logoutForm').hidden = !u;
+    $('#loginLink').hidden = !!u || !d.sso;
+    $('#acct').hidden = false;
+  } catch (e) {}
 }
 async function loadHistory() {
   try {
@@ -2617,7 +2664,7 @@ $('#file').addEventListener('change', async (e) => {
   } catch (err) { toast('Gagal: ' + err.message, 5000); }
 });
 
-greet(); renderList(); setTitle(); refreshStatus(); autosize(); loadHistory();
+greet(); renderList(); setTitle(); refreshStatus(); autosize(); loadHistory(); loadAccount();
 if (!TOUCH) input.focus();
 </script>
 </body>
