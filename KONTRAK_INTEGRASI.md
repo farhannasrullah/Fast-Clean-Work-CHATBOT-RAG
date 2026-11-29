@@ -39,6 +39,8 @@ Presensi tidak membaca file `.env` sendiri; isi variabelnya di shell atau di pan
 | `DELETE /api/docs/{nama}` | `x-admin-token` | 202 `{deleted, indexing:true}`; file dipindah ke arsip |
 | `POST /api/chat` | lihat bagian 4 | `{answer, sources[], escalate, wa_url, rid, ...}` |
 | `POST /api/chat/stream` | sama | SSE: `meta`, `delta`, `final`, `error` |
+| `GET /api/me` | sesi/Bearer SSO | `{sso, user: {name, role} \| null}` (panel akun) |
+| `POST /logout` | – | hapus sesi chatbot saja; ditolak dari situs lain |
 
 Isi `chat_logs[]`: `chat_id, profile_id, room_id, category, user_query, ai_response, timestamp, conversation_id, rid`.
 
@@ -71,12 +73,15 @@ Web utama harus memeriksa bahwa `redirect` termasuk daftar alamat layanan AI seb
 
 ## 5. Yang perlu dikerjakan di web utama (Putra)
 
-- [ ] `ragChatbot.service.ts`: kirim `x-admin-token` pada dua panggilan `GET /api/docs` (sekarang 401).
-- [ ] `ragChatbot.service.ts`: teruskan token pengguna ke `POST /api/chat`.
-- [ ] Halaman login: dukung `redirect` + `state` (bagian 4) **sebelum** `AUTH_VERIFY_URL` diisi di layanan AI.
+Status 29 November 2026. "Selesai, belum rilis" = ada di worktree `sso-ai-microservice`, belum di-commit/push.
+
+- [ ] `x-admin-token` pada `GET /api/docs`: selesai, belum rilis (produksi masih 401).
+- [ ] Token pengguna diteruskan ke `POST /api/chat`: selesai, belum rilis.
+- [ ] Login `redirect` + `state` (`POST /api/auth/sso/authorize`): selesai, belum rilis. Isi `AUTH_VERIFY_URL`
+  di layanan AI **setelah** ini rilis.
 - [ ] Sediakan endpoint penerima profil dari presensi (`PROFILE_SYNC_URL`); `/api/profile/{id}` belum ada.
 - [ ] Bila akun guru mau disinkron: panggil `POST /api/guru/sync`.
-- [ ] Konfirmasi `room_id` TK-A dan TK-B (`ROOM_TK_A`, `ROOM_TK_B` di presensi).
+- [x] `room_id` kelas: `room-kelas-a`, `room-kelas-b` (sesuai data seed backend dan bawaan presensi).
 
 Belum didukung chatbot: field `no_docs` pada respons `/api/chat` yang dibaca backend (sinkron otomatis dokumen lokal
 tidak pernah terpicu).
