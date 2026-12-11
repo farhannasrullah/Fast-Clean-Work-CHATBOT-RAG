@@ -49,7 +49,8 @@ _DATA = re.compile(r"\b(siapa|rekap|daftar|berapa (?:anak|murid|siswa|orang|yang
 _GENERAL = re.compile(r"\b(cara|aturan|ketentuan|syarat|batas|kebijakan|prosedur|sistem|wajib|acara|rapat|"
                       r"undangan|besok|lusa)\b")
 _ACTION = re.compile(r"\b(datang|masuk|pulang)\b")
-_WHEN = re.compile(r"\b(hari ini|kemarin|tadi|sudah|belum|jam berapa)\b")
+# "sudah"/"jam berapa" saja tidak cukup: "anak saya sudah 4 tahun, bisa masuk TK?" adalah soal pendaftaran
+_WHEN = re.compile(r"\b(?:hari ini|kemarin|tadi|(?:sudah|belum) (?:datang|pulang)|sudah masuk(?: belum)?\W*$)")
 
 
 def asks_data(question: str) -> bool:

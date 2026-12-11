@@ -1,18 +1,18 @@
 # inti
-groq
-fastembed
-numpy
-pypdf
-python-dotenv
-fastapi
-uvicorn[standard]
-python-multipart
-firebase-admin       # Firestore proyek chatbot (chat_logs, chat_feedback, knowledge_base)
+groq==1.7.0
+fastembed==0.9.1
+numpy==2.5.5
+pypdf==7.3.1
+python-dotenv==1.2.4
+fastapi==0.167.0
+uvicorn[standard]==0.56.0
+python-multipart==0.0.34
+firebase-admin==7.8.0       # Firestore proyek chatbot (chat_logs, chat_feedback, knowledge_base)
 # format dokumen
-python-docx
-openpyxl
-python-pptx
+python-docx==1.2.0
+openpyxl==3.1.5
+python-pptx==1.0.2
 # OCR (opsional; butuh program Tesseract + bahasa 'ind')
-pytesseract
-pillow
-pypdfium2
+pytesseract==0.3.13
+pillow==13.0.0
+pypdfium2==5.15.2

@@ -8,3 +8,6 @@ docs_archive/
 .fastembed_cache/
 __pycache__/
 *firebase-adminsdk*.json
+# dokumen capstone
+C400.pdf
+C500.pdf

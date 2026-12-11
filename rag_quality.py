@@ -37,7 +37,7 @@ from urllib.parse import quote
 import numpy as np
 
 # Naikkan angka ini kalau logika chunking berubah -> index otomatis dibangun ulang
-CHUNKER_VERSION = "4"   # v4: judul dokumen ikut di-embed (contextual header)
+CHUNKER_VERSION = "5"   # v5: tabel Word/Excel/PowerPoint menjadi tabel Markdown
 
 
 # ============================================================
@@ -126,7 +126,11 @@ def hybrid_rank(dense: np.ndarray, bm25: np.ndarray | None, *, pool: int = 20, m
 # ============================================================
 class Reranker:
     def __init__(self, model_name: str) -> None:
+        from fastembed.common.model_description import ModelSource
         from fastembed.rerank.cross_encoder import TextCrossEncoder
+        if model_name not in {m["model"] for m in TextCrossEncoder.list_supported_models()}:  # mmarco: di luar daftar fastembed
+            TextCrossEncoder.add_custom_model(model=model_name, sources=ModelSource(hf=model_name),
+                                              model_file="onnx/model_quint8_avx2.onnx")
         print(f"[*] Memuat reranker: {model_name}")
         self.model = TextCrossEncoder(
             model_name,
@@ -151,7 +155,9 @@ def load_reranker(model_name: str) -> Reranker | None:
 # ============================================================
 # Chunking sadar struktur
 # ============================================================
-DAY_RE = re.compile(r"^\W*(?:hari\s+)?(senin|selasa|rabu|kamis|jum'?at|sabtu|minggu)\b", re.I)
+DAY_RE = re.compile(
+    r"^\W*(?:hari\s+)?(senin|selasa|rabu|kamis|jum'?at|sabtu|"
+    r"minggu(?!\s*(?:ke\b|pertama|kedua|ketiga|keempat|kelima|\d{1,2}\b(?![.:]\d))))\b", re.I)  # "Minggu 1" = pekan
 HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*\S)\s*$")
 SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 
@@ -189,7 +195,7 @@ def _table_chunks(rows: list[str], heading: str, max_chars: int) -> list[str]:
     if sum(1 for d in days if d) >= 2:            # tabel jadwal: satu chunk per hari
         groups: list[tuple[str, list[str]]] = []
         for r, d in zip(body, days):
-            if d or not groups:
+            if not groups or (d and d != groups[-1][0]):
                 groups.append((d or "", [r]))
             else:
                 groups[-1][1].append(r)           # baris lanjutan (kolom hari kosong)
@@ -246,9 +252,12 @@ def structured_chunks(text: str, size: int, overlap: int,
             else:
                 segs.append((kind, [ln]))
 
-        for kind, seg in segs:
+        for n, (kind, seg) in enumerate(segs):
             if kind == "table":
-                out.extend(_table_chunks([r for r in seg if r.strip()], heading, max_table))
+                before = [ln.strip() for ln in segs[n - 1][1] if ln.strip()] if n else []
+                caption = before[-1] if before and len(before[-1]) <= 120 else ""  # kalimat tepat di atas tabel
+                label = " > ".join(p for p in (heading, caption) if p)
+                out.extend(_table_chunks([r for r in seg if r.strip()], label, max_table))
                 continue
 
             # 3) teks biasa: kalau ada >= 2 hari berbeda di awal baris, anggap jadwal harian
@@ -272,7 +281,8 @@ def structured_chunks(text: str, size: int, overlap: int,
                         out.append(_prefix(heading, f"Hari {day}") + block)
             else:
                 body = "\n".join(seg).strip()
-                if body:
+                only_caption = n + 1 < len(segs) and len(body) <= 120 and "\n" not in body  # sudah di chunk tabel
+                if body and not only_caption:
                     out.extend(_prefix(heading) + p for p in prose_chunker(body, size, overlap))
     return [c for c in out if c.strip()]
 
@@ -372,13 +382,17 @@ def is_critical(question: str) -> bool:
 
 
 def _numbers(s: str) -> set[str]:
+    """Angka >= 3 digit ('1,5 juta' dan '500 ribu' dijabarkan) dan jam ('7.30', '07:30:00' -> '7:30')."""
     s = re.sub(r"\[\d{1,2}\]", " ", s)
     s = re.sub(r"(?<=\d)[.,](?=\d{3}\b)", "", s)
-    return set(re.findall(r"\d{3,}", s))
+    s = re.sub(r"(\d+(?:[.,]\d+)?)\s*(juta|jt|ribu|rb)\b",
+               lambda m: str(round(float(m[1].replace(",", ".")) * (1_000_000 if m[2][0] in "jJ" else 1_000))), s, flags=re.I)
+    times = re.findall(r"(?<![\d.,:/])([01]?\d|2[0-4])[.:]([0-5]\d)(?::\d{2})?(?![.,:]?\d)", s)
+    return set(re.findall(r"\d{3,}", s)) | {f"{int(h)}:{m}" for h, m in times}
 
 
 def unsupported_numbers(answer: str, context: str, allowed: str = "") -> set[str]:
-    """Angka (>= 3 digit, mis. nominal rupiah) di jawaban yang tidak ada di konteks maupun di info waktu."""
+    """Angka (nominal rupiah, jam) di jawaban yang tidak ada di konteks maupun di info waktu."""
     return _numbers(answer) - _numbers(context) - _numbers(allowed)
 
 

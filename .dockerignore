@@ -6,3 +6,6 @@ docs_archive
 .rag_index
 .fastembed_cache
 logs
+*firebase-adminsdk*.json
+C400.pdf
+C500.pdf

@@ -39,7 +39,8 @@ def ask(question, user, token="tok"):
 
 @pytest.mark.parametrize("question", [
     "anak saya hari ini masuk jam berapa?", "apakah ananda sudah absen?", "siapa yang belum hadir hari ini?",
-    "rekap telat minggu ini", "apakah Budi sudah absen?", "kehadiran anak saya kemarin"])
+    "rekap telat minggu ini", "apakah Budi sudah absen?", "kehadiran anak saya kemarin",
+    "anak saya sudah pulang?", "anak saya sudah masuk belum?"])
 def test_data_questions_are_recognised(question):
     assert attendance.asks_data(question)
 
@@ -47,7 +48,9 @@ def test_data_questions_are_recognised(question):
 @pytest.mark.parametrize("question", [
     "bagaimana cara absen?", "jam berapa batas terlambat?", "apa aturan presensi di sekolah?",
     "apakah orang tua wajib hadir rapat hari ini?", "berapa biaya pendaftaran?",
-    "apa syarat anak saya masuk TK A?", "jadwal pelajaran hari ini"])
+    "apa syarat anak saya masuk TK A?", "jadwal pelajaran hari ini",
+    "anak saya sudah 4 tahun, bisa masuk TK A?", "jam berapa anak saya masuk sekolah?",
+    "anak saya belum masuk TK, kapan bisa daftar?"])
 def test_general_questions_stay_with_the_documents(question):
     assert not attendance.asks_data(question)
 

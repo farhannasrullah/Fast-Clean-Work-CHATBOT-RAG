@@ -59,7 +59,7 @@ import security
 from security import (AUTH_VERIFY_URL, IMAGE_EXT, SESSION_COOKIE, STATE_COOKIE, SUPPORTED_EXT, RateLimiter, chat_user,
                       current_user, is_anonymous, login_url, request_token, require_admin, save_document, verify_token)
 from ops import (LOG_QUESTIONS, FeedbackStore, IndexStatus, clip_q, compute_stats, friendly_error,
-                 log_event, setup_logging)
+                 iter_log, log_event, setup_logging)
 from rag_quality import (_MARK_RE, BM25, CHUNKER_VERSION, hybrid_rank, is_critical, load_reranker, ocr_pages,
                          postprocess_answer, structured_chunks)
 from llm_router import (LLMRouter, PromptGuard, QuotaTracker, chain_of, load_limits, parse_models,
@@ -100,10 +100,10 @@ class Config:
     # Embedding
     embed_model: str = os.getenv("EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
 
-    # Data dan index
-    docs_dir: Path = Path(os.getenv("DOCS_DIR", "docs"))
-    index_dir: Path = Path(os.getenv("INDEX_DIR", ".rag_index"))
-    archive_dir: Path = Path(os.getenv("ARCHIVE_DIR", "docs_archive"))
+    # Data dan index (folder kerja sementara; penyimpanan tetap = Firestore)
+    docs_dir: Path = Path("docs")
+    index_dir: Path = Path(".rag_index")
+    archive_dir: Path = Path("docs_archive")
     max_upload_files: int = 5
 
     # Chunking (karakter)
@@ -284,6 +284,23 @@ def doc_files(cfg: Config) -> list[Path]:
             if p.is_file() and p.suffix.lower() in SUPPORTED_EXT and not p.name.startswith("~$")]
 
 
+def table_text(rows, title: str = "") -> str:
+    """Baris tabel menjadi '| a |  | c |': sel kosong dipertahankan supaya nilai tidak bergeser kolom.
+    Baris judul (satu sel terisi) di atas tabel menjadi teks biasa, dipakai structured_chunks sebagai keterangan."""
+    rows = [[" ".join(str("" if c is None else c).replace("|", "/").split()) for c in r] for r in rows]
+    rows = [r for r in rows if any(r)]
+    if not rows:
+        return ""
+    titles = [title] if title else []
+    if all(sum(map(bool, r)) == 1 for r in rows):  # satu kolom: bukan tabel
+        return "\n".join(titles + ["".join(r) for r in rows])
+    while sum(map(bool, rows[0])) == 1:
+        titles.append("".join(rows.pop(0)))
+    used = sorted({i for r in rows for i, c in enumerate(r) if c})
+    lines = ["| " + " | ".join(r[i] if i < len(r) else "" for i in used) + " |" for r in rows]
+    return "\n".join(([" - ".join(titles)] if titles else []) + lines)
+
+
 def read_docx(path: Path) -> str:
     """Paragraf dan tabel Word sesuai urutan; satu tabel = satu blok."""
     from docx import Document
@@ -295,42 +312,29 @@ def read_docx(path: Path) -> str:
     for el in doc.element.body.iterchildren():
         tag = el.tag.rsplit("}", 1)[-1]
         if tag == "p":
-            text = Paragraph(el, doc).text.strip()
-            if text:
-                blocks.append(text)
+            blocks.append(Paragraph(el, doc).text.strip())
         elif tag == "tbl":
             rows = []
             for row in Table(el, doc).rows:
-                cells: list[str] = []
-                for c in row.cells:
-                    text = c.text.strip().replace("\n", " ")
-                    if text and (not cells or cells[-1] != text):  # sel merged terbaca dobel
-                        cells.append(text)
-                if cells:
-                    rows.append(" | ".join(cells))
-            if rows:
-                blocks.append("\n".join(rows))
-    return "\n\n".join(blocks)
+                cells, prev = [], None
+                for c in row.cells:  # sel merged muncul berulang sebagai elemen yang sama
+                    cells.append("" if c._tc is prev else c.text)
+                    prev = c._tc
+                rows.append(cells)
+            blocks.append(table_text(rows))
+    return "\n\n".join(b for b in blocks if b)
 
 
 def read_xlsx(path: Path) -> str:
-    """Semua lembar; tiap baris menjadi 'sel | sel | sel'."""
+    """Semua lembar sebagai tabel."""
     from openpyxl import load_workbook
 
     wb = load_workbook(str(path), read_only=True, data_only=True)
-    blocks: list[str] = []
     try:
-        for ws in wb.worksheets:
-            rows = []
-            for row in ws.iter_rows(values_only=True):
-                cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
-                if cells:
-                    rows.append(" | ".join(cells))
-            if rows:
-                blocks.append(f"Lembar: {ws.title}\n" + "\n".join(rows))
+        blocks = [table_text(ws.iter_rows(values_only=True), f"Lembar: {ws.title}") for ws in wb.worksheets]
     finally:
         wb.close()
-    return "\n\n".join(blocks)
+    return "\n\n".join(b for b in blocks if b)
 
 
 def read_pptx(path: Path) -> list[tuple[int, str]]:
@@ -344,12 +348,10 @@ def read_pptx(path: Path) -> list[tuple[int, str]]:
             if shape.has_text_frame and shape.text_frame.text.strip():
                 parts.append(shape.text_frame.text.strip())
             if getattr(shape, "has_table", False) and shape.has_table:
-                for row in shape.table.rows:
-                    cells = [c.text.strip() for c in row.cells if c.text.strip()]
-                    if cells:
-                        parts.append(" | ".join(cells))
-        if parts:
-            out.append((i, "\n".join(parts)))
+                parts.append(table_text([c.text for c in row.cells] for row in shape.table.rows))
+        text = "\n\n".join(p for p in parts if p)
+        if text:
+            out.append((i, text))
     return out
 
 
@@ -457,8 +459,10 @@ def chunk_text(text: str, size: int, overlap: int) -> list[str]:
             continue
         for sent in re.split(r"(?<=[.!?])\s+", p):
             while len(sent) > size:
-                units.append(sent[:size])
-                sent = sent[size:]
+                cut = max(sent.rfind(" ", 0, size), sent.rfind("\n", 0, size))  # jangan memotong angka/kata
+                cut = cut if cut > 0 else size
+                units.append(sent[:cut])
+                sent = sent[cut:].lstrip()
             if sent:
                 units.append(sent)
 
@@ -780,6 +784,8 @@ def is_fresh_fact(question: str) -> bool:
         return True
     if _TREND_RE.search(question) and _POLICY_RE.search(question):
         return True
+    if re.search(r"\b(?:libur\w*|masuk)\b", question, re.I):  # "kapan libur lebaran?" = kalender sekolah
+        return False
     return bool(_RELIGIOUS_DATE_RE.search(question) and _YEAR_RE.search(question))
 
 
@@ -799,7 +805,7 @@ _FOLLOWUP_RE = re.compile(
     r"\b(?:itu|tersebut|tadi|dia|mereka|lalu|terus|lainnya|bagaimana\s+dengan|kalau\s+begitu|\w{3,}nya)\b", re.I)
 
 # kata sapaan yang tidak mengubah makna, dibuang dari kunci cache
-_CACHE_FILLER = {"kak", "kakak", "bina", "bu", "pak", "bunda", "ayah", "min", "admin", "ya", "dong", "nih", "sih",
+_CACHE_FILLER = {"kak", "kakak", "bina", "bu", "pak", "min", "admin", "ya", "dong", "nih", "sih",
                  "deh", "tolong", "mohon", "mau", "tanya", "nanya", "permisi", "halo", "hai", "assalamualaikum"}
 
 
@@ -855,6 +861,12 @@ class TTLCache:
             self._d.clear()
 
 
+def _log_guard(res: dict, mode: str, question: str, rid: str) -> None:
+    blocked = res["verdict"] == "block"
+    log_event("prompt_guard", level="warning" if blocked else "info", rid=rid, mode=mode, verdict=res["verdict"],
+              score=res["score"], by=res["by"], category=res["category"], q=clip_q(question) if blocked else None)
+
+
 # ============================================================
 # RAG CHATBOT
 # ============================================================
@@ -907,19 +919,19 @@ class RAGChatbot:
         return self._guard_pool.submit(self.guard.check, text, rid)
 
     def _guard_blocked(self, fut, question: str, rid: str) -> bool:
-        """Mode 'log' hanya mencatat; mode 'block' menolak."""
+        """Mode 'log' hanya mencatat (tanpa menahan jawaban); mode 'block' menolak."""
         if fut is None:
+            return False
+        if self.guard.mode != "block":
+            fut.add_done_callback(lambda f: _log_guard(f.result(), self.guard.mode, question, rid))
             return False
         try:
             res = fut.result(timeout=self.cfg.prompt_guard_timeout)
         except Exception as e:
             log_event("guard_timeout", level="warning", rid=rid, error=type(e).__name__)
             return False
-        if res["score"] is not None or res["by"] != "off":
-            log_event("prompt_guard", level="warning" if res["verdict"] == "block" else "info", rid=rid,
-                      mode=self.guard.mode, verdict=res["verdict"], score=res["score"], by=res["by"],
-                      category=res["category"], q=clip_q(question) if res["verdict"] == "block" else None)
-        return self.guard.mode == "block" and res["verdict"] == "block"
+        _log_guard(res, self.guard.mode, question, rid)
+        return res["verdict"] == "block"
 
     @staticmethod
     def _guard_refusal() -> dict:
@@ -1293,14 +1305,53 @@ def reindex(force: bool = False) -> None:
     log_event("index_done", force=force, chunks=n, seconds=round(time.perf_counter() - t0, 1))
 
 
+def unreadable(names: list[str]) -> list[str]:
+    """File yang tidak menghasilkan satu potongan pun (rusak, berkata sandi, foto buram)."""
+    indexed = {c.source for c in bot.store.chunks}
+    return [n for n in names if n not in indexed]
+
+
+def restore_docs(cfg: Config) -> str:
+    """Muat dokumen dari Firestore ke folder kerja (disk hosting kosong tiap deploy). Return pesan error, "" bila lengkap."""
+    if not fs.enabled():
+        return ""
+    docs = fs.kb_list()
+    if docs is None:
+        return "Daftar dokumen di Firestore tidak bisa dibaca."
+    names = [d["file_name"] for d in docs]
+    local = {p.name for p in doc_files(cfg)}
+    failed = []
+    for name in names:
+        if name in local:
+            continue
+        try:
+            save_document(fs.kb_read(name) or b"", name, cfg.docs_dir, cfg.archive_dir)
+        except (ValueError, OSError):
+            failed.append(name)
+    log_event("docs_restored", level="warning" if failed else "info", total=len(names), failed=failed)
+    return f"Dokumen gagal dimuat dari Firestore: {', '.join(failed)}" if failed else ""
+
+
+def push_archive(cfg: Config, profile_id: str) -> None:
+    """Pindahkan arsip lokal (versi lama, dokumen terhapus) ke Firestore; file lokal dibuang hanya bila tersimpan."""
+    if fs.enabled() and cfg.archive_dir.exists():
+        for p in cfg.archive_dir.iterdir():
+            if p.is_file() and fs.kb_upsert(p.name, p.read_bytes(), profile_id, status="Arsip", coll=fs.ARCHIVE):
+                p.unlink()
+
+
 def _reindex_bg(saved: list[str], replaced: list[str], profile_id: str = "backend") -> None:
     """Index (dan salin isi file ke Firestore) di thread terpisah supaya request unggah tidak kena timeout."""
     try:
-        for name in saved:
-            fs.kb_upsert(name, (bot.cfg.docs_dir / name).read_bytes(), profile_id)
+        push_archive(bot.cfg, profile_id)
+        lost = [n for n in saved if not fs.kb_upsert(n, (bot.cfg.docs_dir / n).read_bytes(), profile_id)]
         reindex(force=True)
-        fs.kb_mark_synced(saved)
-        log_event("upload", saved=saved, replaced=replaced, chunks=len(bot.store.chunks))
+        bad = unreadable(saved)
+        fs.kb_mark_synced([n for n in saved if n not in bad + lost])
+        if lost:  # jangan dilaporkan sukses: tanpa salinan Firestore, file hilang saat deploy berikutnya
+            index_status.fail(f"Gagal menyimpan ke Firestore, unggah ulang: {', '.join(lost)}")
+        log_event("upload", level="warning" if bad else "info", saved=saved, replaced=replaced, unreadable=bad,
+                  chunks=len(bot.store.chunks))
     except Exception:
         pass  # sudah dicatat di reindex() dan IndexStatus
     finally:
@@ -1320,14 +1371,25 @@ async def lifespan(app: FastAPI):
     anyio.to_thread.current_default_thread_limiter().total_tokens = max(8, cfg.threadpool)
     bot = RAGChatbot(cfg)
     try:
+        problem = restore_docs(cfg)
         reindex()
+        if problem:
+            index_status.fail(problem)
     except Exception:
         pass  # server tetap hidup; /api/health melaporkan error
     try:
         bot.store.search("jadwal kegiatan", 2, 0.0)  # pemanasan embedding dan reranker
     except Exception:
         pass
+    stop = threading.Event()
+
+    def flush_loop():
+        while not stop.wait(60):
+            fs.flush_stats()
+    threading.Thread(target=flush_loop, daemon=True, name="stats").start()
     yield
+    stop.set()
+    fs.flush_stats()
     log_event("shutdown")
 
 
@@ -1389,7 +1451,7 @@ class HistoryItem(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
-    history: list[HistoryItem] = Field(default_factory=list, max_length=16)
+    history: list[HistoryItem] = Field(default_factory=list, max_length=200)  # dipotong di parse_history
     conversation_id: str | None = Field(default=None, max_length=64)
 
 
@@ -1401,14 +1463,15 @@ class FeedbackRequest(BaseModel):
     comment: str = Field(default="", max_length=500)
 
 
-_stats_cache = TTLCache(ttl=60, maxsize=16)
+_stats_cache = TTLCache(ttl=600, maxsize=16)  # kuota gratis Firestore 50.000 baca/hari
 
 
 def cached_stats(days: int) -> dict:
     """compute_stats membaca log + s/d 5.000 feedback Firestore; backend memanggil /api/docs berkala."""
     hit = _stats_cache.get(str(days))
     if hit is None:
-        hit = compute_stats(LOG_DIR, feedback_store, days)
+        rows = fs.stats_rows(days)
+        hit = compute_stats(iter_log(LOG_DIR) if rows is None else rows, feedback_store, days)
         _stats_cache.put(str(days), hit)
     return hit
 
@@ -1418,11 +1481,13 @@ def cached_recent_chats(limit: int) -> list[dict]:
     hit = _stats_cache.get(f"chats:{limit}")
     if hit is None:
         hit = {"rows": fs.recent_chats(limit)}
-        _stats_cache.put(f"chats:{limit}", hit)
+        if hit["rows"]:  # kosong bisa berarti Firestore gagal: jangan ditahan 10 menit
+            _stats_cache.put(f"chats:{limit}", hit)
     return hit["rows"]
 
 
 # Batas request per menit
+ip_burst = RateLimiter(limit=300, window=60)  # sebelum cek login; longgar: web utama dan WiFi sekolah berbagi satu IP
 chat_per_ip = RateLimiter(limit=15, window=60)
 chat_global = RateLimiter(limit=120, window=60, per_ip=False)  # jaga kuota Groq
 admin_per_ip = RateLimiter(limit=10, window=60)                # cegah tebak password
@@ -1473,7 +1538,7 @@ _CDN = {"marked.min.js": "https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.
 
 def _script_tags() -> str:
     """Pakai salinan lokal di static/ bila ada, selain itu CDN."""
-    return "\n".join(f'<script src="/static/{n}"></script>' if (STATIC_DIR / n).is_file() else f'<script src="{u}"></script>'
+    return "\n".join(f'<script defer src="/static/{n}"></script>' if (STATIC_DIR / n).is_file() else f'<script defer src="{u}"></script>'
                      for n, u in _CDN.items())
 
 
@@ -1523,7 +1588,7 @@ def _page_guard(request: Request, token: str, state: str, admin: bool = False):
     return None
 
 
-@app.get("/", response_class=HTMLResponse)
+@app.get("/", response_class=HTMLResponse, dependencies=[Depends(ip_burst)])
 def home(request: Request, token: str = Query("", max_length=4096), state: str = Query("", max_length=128)):
     if (resp := _page_guard(request, token, state)) is not None:
         return resp
@@ -1535,14 +1600,14 @@ def home(request: Request, token: str = Query("", max_length=4096), state: str =
     return resp
 
 
-@app.get("/admin", response_class=HTMLResponse)
+@app.get("/admin", response_class=HTMLResponse, dependencies=[Depends(ip_burst)])
 def admin_page(request: Request, token: str = Query("", max_length=4096), state: str = Query("", max_length=128)):
     if (resp := _page_guard(request, token, state, admin=True)) is not None:
         return resp
     return ADMIN_PAGE.replace("__BOT__", BOT_NAME).replace("__SCHOOL__", SCHOOL_NAME)
 
 
-@app.get("/api/me")
+@app.get("/api/me", dependencies=[Depends(ip_burst)])
 def me(user: dict | None = Depends(chat_user)):
     """Untuk panel akun: hanya nama dan peran milik sesi ini. user null = tamu / mode lokal."""
     return {"sso": bool(AUTH_VERIFY_URL),
@@ -1572,7 +1637,9 @@ def list_docs(limit: int = Query(200, ge=1, le=1000), days: int = Query(7, ge=1,
     stats = [p.stat() for p in paths]
     info = [{"name": f, "size": st.st_size, "modified": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="minutes")}
             for f, st in zip(files, stats)]
-    return {"files": files, "file_info": info, "chunks": len(bot.store.chunks), "state": index_status.snapshot()["state"],
+    state = index_status.snapshot()["state"]
+    return {"files": files, "file_info": info, "chunks": len(bot.store.chunks), "state": state,
+            "unreadable": unreadable(files) if state == "idle" else [],
             "chat_logs": cached_recent_chats(limit), "stats": cached_stats(days)}
 
 
@@ -1594,9 +1661,10 @@ def delete_doc(name: str):
     if not _upload_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Unggahan/indexing lain sedang berjalan. Coba lagi nanti.")
     try:
+        if not fs.kb_delete(path.name):  # Firestore dulu: kalau gagal, file akan muncul lagi saat server dinyalakan ulang
+            raise HTTPException(status_code=503, detail="Gagal menghapus dari Firestore. Coba lagi sebentar.")
         bot.cfg.archive_dir.mkdir(parents=True, exist_ok=True)
         shutil.move(str(path), str(bot.cfg.archive_dir / f"{path.stem}.dihapus-{uuid.uuid4().hex[:6]}{path.suffix}"))
-        fs.kb_delete(path.name)
         index_status.start()
         threading.Thread(target=_reindex_bg, args=([], []), daemon=True, name="reindex").start()
     except Exception:
@@ -1604,6 +1672,50 @@ def delete_doc(name: str):
         raise
     log_event("doc_deleted", file=path.name)
     return JSONResponse({"deleted": path.name, "indexing": True}, status_code=202)
+
+
+_ARCHIVED_RE = re.compile(r"(.+)\.(?:\d{8}-\d{6}|dihapus)-[0-9a-f]{6}(\.\w+)")  # nama buatan save_document / delete_doc
+
+
+@app.get("/api/archive", dependencies=[Depends(docs_per_ip), Depends(require_admin)])
+def list_archive():
+    """Versi lama dan dokumen terhapus, terbaru dulu."""
+    docs = fs.kb_list(fs.ARCHIVE)
+    if docs is None and fs.enabled():
+        raise HTTPException(status_code=503, detail="Arsip di Firestore tidak bisa dibaca. Coba lagi sebentar.")
+    return sorted(docs or [], key=lambda d: d["uploaded_at"] or "", reverse=True)
+
+
+@app.post("/api/archive/{name}/restore", dependencies=[Depends(admin_per_ip), Depends(require_admin)])
+def restore_archive(name: str, request: Request):
+    """Aktifkan lagi dokumen arsip dengan nama aslinya; versi yang sedang aktif ikut diarsipkan."""
+    data, m = fs.kb_read(name, fs.ARCHIVE), _ARCHIVED_RE.fullmatch(name)
+    if not data or not m:
+        raise HTTPException(status_code=404, detail="Arsip tidak ditemukan atau tidak bisa dibaca.")
+    if not _upload_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Unggahan/indexing lain sedang berjalan. Coba lagi nanti.")
+    try:
+        saved, replaced = save_document(data, m[1] + m[2], bot.cfg.docs_dir, bot.cfg.archive_dir)
+        index_status.start()
+        user = getattr(request.state, "user", None)
+        threading.Thread(target=_reindex_bg, args=([saved], [saved] if replaced else [],
+                                                   user["profile_id"] if user else "backend"),
+                         daemon=True, name="reindex").start()
+    except Exception as e:
+        _upload_lock.release()
+        if isinstance(e, ValueError):
+            raise HTTPException(status_code=400, detail=f"Arsip tidak bisa dipulihkan: {e}.")
+        raise
+    return JSONResponse({"restored": saved, "indexing": True}, status_code=202)
+
+
+@app.delete("/api/archive/{name}", dependencies=[Depends(admin_per_ip), Depends(require_admin)])
+def delete_archive(name: str):
+    """Hapus permanen dari arsip."""
+    if not fs.kb_delete(name, fs.ARCHIVE):
+        raise HTTPException(status_code=503, detail="Gagal menghapus dari Firestore. Coba lagi sebentar.")
+    log_event("archive_deleted", file=name)
+    return {"deleted": name}
 
 
 @app.get("/api/health")
@@ -1661,14 +1773,15 @@ def upload(request: Request, files: list[UploadFile] = File(...), sync: bool = F
             worker.join(UPLOAD_SYNC_WAIT)
         indexing = not sync or worker.is_alive()
         failed = sync and not indexing and index_status.snapshot()["state"] == "error"
-        return JSONResponse({"saved": saved, "replaced": replaced, "skipped": skipped, "indexing": indexing},
+        return JSONResponse({"saved": saved, "replaced": replaced, "skipped": skipped, "indexing": indexing,
+                             "unreadable": [] if indexing or failed else unreadable(saved)},
                             status_code=500 if failed else 200 if sync and not indexing else 202)
     finally:
         if not started:
             _upload_lock.release()
 
 
-@app.post("/api/feedback", dependencies=[Depends(chat_user), Depends(feedback_per_ip), Depends(feedback_global)])
+@app.post("/api/feedback", dependencies=[Depends(ip_burst), Depends(chat_user), Depends(feedback_per_ip), Depends(feedback_global)])
 def feedback(req: FeedbackRequest, request: Request):
     user = chat_identity(request)
     feedback_store.add({
@@ -1676,7 +1789,7 @@ def feedback(req: FeedbackRequest, request: Request):
         "profile_id": user["profile_id"] if user else None,
         "rating": req.rating,
         "q": clip_q(req.question, 500),
-        "a": req.answer[:1500] if LOG_QUESTIONS else None,
+        "a": req.answer[:1500] if LOG_QUESTIONS and attendance.HEADER not in req.answer else None,  # tanpa data anak
         "comment": req.comment.strip(),
     })
     log_event("feedback", rid=req.rid, rating=req.rating)
@@ -1701,7 +1814,7 @@ def debug_search(q: str = Query(..., max_length=500), k: int = Query(8, ge=1, le
     return [{"score": round(s, 3), "source": c.source, "page": c.page, "text": c.text} for c, s in res]
 
 
-CHAT_DEPS = [Depends(chat_user), Depends(chat_per_ip), Depends(chat_global)]  # urutan penting: user dulu
+CHAT_DEPS = [Depends(ip_burst), Depends(chat_user), Depends(chat_per_ip), Depends(chat_global)]  # urutan penting: user dulu
 
 
 _fs_bg = ThreadPoolExecutor(max_workers=1, thread_name_prefix="firestore")  # FIFO: urutan log terjaga
@@ -1725,14 +1838,14 @@ def _log_chat(request: Request, message: str, answer: str, rid: str, conversatio
         _fs_bg.submit(fs.log_chat, user, message, answer, rid, conversation_id)
 
 
-@app.get("/api/chat/history")
+@app.get("/api/chat/history", dependencies=[Depends(ip_burst)])
 def chat_history(request: Request, _=Depends(chat_user)):
     """Riwayat milik pengguna yang sedang masuk (CBAC: tidak bisa membaca milik orang lain)."""
     user = chat_identity(request)
     return fs.chat_history(user["profile_id"]) if user else []
 
 
-@app.delete("/api/chat/history")
+@app.delete("/api/chat/history", dependencies=[Depends(ip_burst)])
 def delete_chat_history(request: Request, conversation_id: str | None = Query(None, max_length=64),
                         _=Depends(chat_user)):
     """Hapus manual: satu percakapan (conversation_id) atau seluruh riwayat milik pengguna."""
@@ -2263,7 +2376,7 @@ function setMd(node, text, sources) {
 }
 
 // ---------- efek mengetik ----------
-const MIN_CPS = 45, MAX_CPS = 280;
+const MIN_CPS = 120, MAX_CPS = 1200;
 function caretTo(b) {
   const ok = /^(P|UL|OL|LI|STRONG|EM|H1|H2|H3|H4|BLOCKQUOTE)$/;
   let n = b;
@@ -2290,7 +2403,7 @@ function makeTypewriter(node, getSources) {
     if (backlog > 0) {
       if (fast) shown = target.length;
       else {
-        const cps = Math.min(MAX_CPS, Math.max(MIN_CPS, backlog * 1.2));
+        const cps = Math.min(MAX_CPS, Math.max(MIN_CPS, backlog * 3));
         carry += cps * dt / 1000;
         const n = Math.floor(carry);
         if (n > 0) {
@@ -2658,9 +2771,14 @@ $('#file').addEventListener('change', async (e) => {
       try { info = await (await fetch('/api/health')).json(); st = info.index; } catch (e) {}
     }
     refreshStatus();
-    if (st === 'error') toast('File tersimpan, tetapi indexing gagal. Periksa logs/app.log.', 6000);
+    if (st === 'error') toast('Unggahan bermasalah. Lihat "Status index" di dasbor admin.', 6000);
     else if (st === 'indexing') toast('Indexing masih berjalan. Cek lagi nanti.', 5000);
-    else toast('Selesai: ' + (info ? info.chunks : '?') + ' potongan siap dipakai.');
+    else {
+      const docs = await fetch('/api/docs?limit=1', { headers: adminHeaders() }).then((x) => x.json()).catch(() => ({}));
+      const bad = d.saved.filter((n) => (docs.unreadable || []).includes(n));
+      if (bad.length) toast('Tidak terbaca, jadi tidak dipakai: ' + bad.join(', '), 8000);
+      else toast('Selesai: ' + (info ? info.chunks : '?') + ' potongan siap dipakai.');
+    }
   } catch (err) { toast('Gagal: ' + err.message, 5000); }
 });
 
@@ -2728,6 +2846,9 @@ th { font-size:11.5px; color:var(--t3); } td.n { text-align:right; font-variant-
       </div>
       <p class="hint" style="margin-top:8px">Unggah file bernama sama = ganti versi (versi lama diarsipkan). Hapus = dipindah ke arsip. Maks 5 file, 10 MB per file.</p>
       <div style="overflow-x:auto"><table id="docs"></table></div>
+      <input type="file" id="docSwap" hidden>
+      <details style="margin-top:12px"><summary style="cursor:pointer;font-size:13px">Arsip: versi lama dan dokumen terhapus</summary>
+        <div style="overflow-x:auto"><table id="arch"></table></div></details>
     </div>
     <div class="two">
       <div class="card"><h2>Pertanyaan per hari</h2><div class="bars" id="bars"></div></div>
@@ -2744,6 +2865,11 @@ th { font-size:11.5px; color:var(--t3); } td.n { text-align:right; font-variant-
     </div>
   </div>
 </div>
+<dialog id="editor" aria-labelledby="edName" style="width:min(820px,94vw);border:1px solid var(--b);border-radius:14px;padding:16px">
+  <h2 id="edName"></h2>
+  <textarea id="edText" aria-label="Isi dokumen" style="width:100%;height:55vh;font:13px/1.5 ui-monospace,monospace"></textarea>
+  <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px"><button id="edCancel">Batal</button><button id="edSave">Simpan</button></div>
+</dialog>
 <script>
 const $ = (s) => document.querySelector(s);
 const KIND = { chat: 'Dijawab dari dokumen', cache_hit: 'Dari cache', smalltalk: 'Sapaan', out_of_scope: 'Di luar lingkup (ditolak)',
@@ -2818,18 +2944,33 @@ async function load() {
   ].map(([k, v]) => '<tr><td>' + k + '</td><td>' + v + '</td></tr>'), '');
 }
 // ---------- dokumen RAG (CRUD) ----------
+function upload(files) {
+  const fd = new FormData(); files.forEach((f) => fd.append('files', f));
+  return docRequest('/api/upload', { method: 'POST', body: fd }, 'mengunggah dan mengindeks…');
+}
 const authHeaders = () => { const t = token(); return t ? { 'X-Admin-Token': t } : {}; };
 const size = (b) => b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
 async function loadDocs() {
   const r = await fetch('/api/docs?limit=1', { headers: authHeaders(), cache: 'no-store' });
   if (!r.ok) { $('#docState').textContent = '(gagal memuat: HTTP ' + r.status + ')'; return null; }
   const d = await r.json();
-  $('#docState').textContent = '· ' + (d.state === 'indexing' ? 'sedang mengindeks…' : d.files.length + ' file, ' + d.chunks + ' potongan');
-  rows($('#docs'), d.file_info.map((f) => '<tr><td>' + esc(f.name) + '</td><td class="n" style="width:80px">' + size(f.size) +
+  $('#docState').textContent = '· ' + (d.state === 'indexing' ? 'sedang mengindeks…' : d.state === 'error' ? 'bermasalah, lihat Status index (Muat ulang)' : d.files.length + ' file, ' + d.chunks + ' potongan');
+  rows($('#docs'), d.file_info.map((f) => '<tr><td>' + esc(f.name) + (d.unreadable.includes(f.name) ? ' <small class="err">tidak terbaca</small>' : '') + '</td><td class="n" style="width:80px">' + size(f.size) +
     '</td><td style="width:130px"><small>' + esc(f.modified.replace('T', ' ')) + '</small></td>' +
-    '<td style="width:150px;text-align:right;white-space:nowrap"><button data-dl="' + esc(f.name) + '">Unduh</button> ' +
+    '<td style="text-align:right;white-space:nowrap"><button data-dl="' + esc(f.name) + '">Unduh</button> ' +
+    (/\.(txt|md|csv)$/i.test(f.name) ? '<button data-edit="' + esc(f.name) + '">Edit</button> ' : '') +
+    '<button data-swap="' + esc(f.name) + '">Ganti file</button> ' +
     '<button data-del="' + esc(f.name) + '">Hapus</button></td></tr>'), 'Belum ada dokumen.');
+  loadArchive();
   return d;
+}
+async function loadArchive() {
+  const r = await fetch('/api/archive', { headers: authHeaders(), cache: 'no-store' });
+  const list = r.ok ? await r.json() : [];
+  rows($('#arch'), list.map((f) => '<tr><td>' + esc(f.file_name) + '</td><td class="n" style="width:80px">' + size(f.file_size_bytes || 0) +
+    '</td><td style="width:130px"><small>' + esc((f.uploaded_at || '').slice(0, 10)) + '</small></td>' +
+    '<td style="text-align:right;white-space:nowrap"><button data-res="' + esc(f.file_name) + '">Pulihkan</button> ' +
+    '<button data-purge="' + esc(f.file_name) + '">Hapus permanen</button></td></tr>'), r.ok ? 'Arsip kosong.' : 'Arsip gagal dimuat.');
 }
 async function untilIndexed() {  // /api/health: status index tanpa membaca Firestore
   for (let i = 0; i < 300; i++) {
@@ -2842,22 +2983,50 @@ async function untilIndexed() {  // /api/health: status index tanpa membaca Fire
 async function docRequest(url, opts, okMsg) {
   const r = await fetch(url, { ...opts, headers: authHeaders() });
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) { alert('Gagal: ' + ((typeof d.detail === 'string' ? d.detail : d.detail && d.detail.message) || 'HTTP ' + r.status)); return; }
+  if (!r.ok) { alert('Gagal: ' + ((typeof d.detail === 'string' ? d.detail : d.detail && d.detail.message) || 'HTTP ' + r.status)); return false; }
   $('#docState').textContent = '· ' + okMsg;
-  await untilIndexed();
+  untilIndexed();  // latar: dialog edit bisa langsung ditutup
+  return true;
 }
 $('#docUp').onclick = () => $('#docFile').click();
 $('#docFile').onchange = async (e) => {
   const files = Array.from(e.target.files); e.target.value = '';
-  if (!files.length) return;
-  const fd = new FormData(); files.forEach((f) => fd.append('files', f));
-  await docRequest('/api/upload', { method: 'POST', body: fd }, 'mengunggah dan mengindeks…');
+  if (files.length) await upload(files);
+};
+const ext = (n) => n.slice(n.lastIndexOf('.')).toLowerCase();
+$('#docSwap').onchange = async (e) => {  // isi file baru, nama tetap
+  const f = e.target.files[0], name = e.target.dataset.name; e.target.value = '';
+  if (!f) return;
+  if (ext(f.name) !== ext(name)) { alert('Jenis file harus sama (' + ext(name) + ').'); return; }
+  await upload([new File([f], name, { type: f.type })]);
+};
+$('#edCancel').onclick = () => $('#editor').close();
+$('#edSave').onclick = async () => {
+  $('#edSave').disabled = true;
+  try { if (await upload([new File([$('#edText').value], $('#edName').textContent, { type: 'text/plain' })])) $('#editor').close(); }
+  finally { $('#edSave').disabled = false; }
+};
+$('#arch').onclick = async (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  const name = b.dataset.res || b.dataset.purge, url = '/api/archive/' + encodeURIComponent(name);
+  if (b.dataset.res) {
+    if (confirm('Pulihkan "' + name + '"? Versi yang aktif sekarang dipindah ke arsip.')) await docRequest(url + '/restore', { method: 'POST' }, 'memulihkan dan mengindeks…');
+  } else if (confirm('Hapus permanen "' + name + '"? Tidak bisa dikembalikan.')) await docRequest(url, { method: 'DELETE' }, 'menghapus…');
 };
 $('#docs').onclick = async (e) => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.del) {
     if (!confirm('Hapus "' + b.dataset.del + '" dari basis pengetahuan? File dipindah ke arsip.')) return;
     await docRequest('/api/docs/' + encodeURIComponent(b.dataset.del), { method: 'DELETE' }, 'menghapus dan mengindeks ulang…');
+  } else if (b.dataset.swap) {
+    $('#docSwap').dataset.name = b.dataset.swap; $('#docSwap').accept = ext(b.dataset.swap); $('#docSwap').click();
+  } else if (b.dataset.edit) {
+    const r = await fetch('/api/docs/' + encodeURIComponent(b.dataset.edit), { headers: authHeaders(), cache: 'no-store' });
+    if (!r.ok) { alert('Gagal membuka (HTTP ' + r.status + ').'); return; }
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(await r.arrayBuffer()); }
+    catch (err) { alert('File ini bukan teks UTF-8. Unduh, perbaiki, lalu pakai Ganti file.'); return; }
+    $('#edName').textContent = b.dataset.edit; $('#edText').value = text; $('#editor').showModal();
   } else if (b.dataset.dl) {
     const r = await fetch('/api/docs/' + encodeURIComponent(b.dataset.dl), { headers: authHeaders() });
     if (!r.ok) { alert('Gagal mengunduh (HTTP ' + r.status + ').'); return; }
