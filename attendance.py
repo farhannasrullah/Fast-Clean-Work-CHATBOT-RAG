@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from urllib.request import Request, urlopen
 
@@ -109,13 +110,14 @@ def _from_firestore(dates: list[str]) -> list[dict]:
 
 
 def _from_api(dates: list[str], token: str) -> list[dict]:
-    rows: list[dict] = []
-    for day in dates:
+    def fetch(day: str) -> list[dict]:
         req = Request(f"{API_URL}?date={day}",
                       headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
         with urlopen(req, timeout=8) as r:
-            rows += json.loads(r.read().decode("utf-8"))["data"]["logs"]
-    return rows
+            return json.loads(r.read().decode("utf-8"))["data"]["logs"]
+
+    with ThreadPoolExecutor(max_workers=len(dates)) as pool:  # "minggu ini": 7 x 8 detik bila berurutan
+        return [row for rows in pool.map(fetch, dates) for row in rows]
 
 
 def _ids(row: dict) -> list[str]:

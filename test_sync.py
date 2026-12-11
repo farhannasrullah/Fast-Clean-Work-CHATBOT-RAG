@@ -578,3 +578,56 @@ def test_replaced_and_deleted_docs_are_archived_and_restorable(monkeypatch, db, 
     assert client.post("/api/archive/tidak-ada.txt/restore", headers=adm).status_code == 404
     assert client.get("/api/archive").status_code == 401 and client.delete("/api/archive/x").status_code == 401
     app_mod.admin_per_ip._hits.clear()
+
+
+# ---------------- web utama bermasalah bukan berarti sesi habis; login gagal tidak berputar terus ----------------
+def test_broken_main_web_is_503_not_expired_session(monkeypatch):
+    import http.client
+    import io
+    from urllib.error import HTTPError, URLError
+
+    monkeypatch.setattr(security, "AUTH_VERIFY_URL", "http://t/me")
+
+    def status(result):
+        def fake(*a, **k):
+            if isinstance(result, Exception):
+                raise result
+            return io.BytesIO(result)
+        monkeypatch.setattr(security, "urlopen", fake)
+        try:
+            return security._fetch_session("tok")
+        except HTTPException as e:
+            return e.status_code
+    http_error = lambda code: HTTPError("u", code, "x", {}, None)
+    assert status(http_error(401)) is None and status(http_error(403)) is None
+    for broken in (http_error(404), http_error(429), http_error(502), URLError("x"), TimeoutError(),
+                   http.client.RemoteDisconnected("x"), http.client.IncompleteRead(b""),
+                   b"<html>", b"{}", b"[]", b'{"data": null}', b'{"data": {"user": {"is_verified": true}}}'):
+        assert status(broken) == 503, broken
+
+
+@pytest.mark.parametrize("cookies", [True, False])
+def test_failed_login_stops_at_a_message_instead_of_looping(sso, cookies):
+    from urllib.parse import parse_qs, urlsplit
+
+    browser = TestClient(app_mod.app)
+    url, seen = "/admin", []
+    for _ in range(6):                                       # web utama selalu langsung mengembalikan token yang ditolak
+        r = browser.get(url, follow_redirects=False)
+        seen.append(r.status_code)
+        if r.status_code != 303:
+            break
+        if not cookies:
+            browser.cookies.clear()
+        q = parse_qs(urlsplit(r.headers["location"]).query)
+        back = q["redirect"][0]
+        token = "palsu" if cookies else "tok-admin"
+        url = back + ("&" if "?" in back else "?") + f"token={token}&state={q['state'][0]}"
+    assert seen == [303, 303, 401] and "Coba lagi" in r.text and "/admin?masuk=1" in r.text
+
+
+def test_successful_retry_cleans_the_url(sso):
+    browser = TestClient(app_mod.app)
+    state = browser.get("/?token=palsu&state=x", follow_redirects=False).cookies["kb_sso_state"]
+    r = browser.get(f"/?coba=1&token=tok-wali&state={state}", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "http://testserver/"

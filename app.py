@@ -1551,10 +1551,12 @@ def static_file(name: str):
                         headers={"Cache-Control": "public, max-age=86400"})
 
 
-def _to_login(request: Request):
-    """Redirect ke web utama dengan state acak (disimpan di cookie 10 menit)."""
+def _to_login(request: Request, retry: bool = False):
+    """Redirect ke web utama dengan state acak (disimpan di cookie 10 menit).
+    retry: tandai alamat kembali dengan coba=1, supaya kegagalan kedua berhenti di pesan (tidak berputar terus)."""
     state = uuid.uuid4().hex
-    target = login_url(str(request.url.remove_query_params(["token", "state"])), state)
+    back = request.url.remove_query_params(["token", "state", "coba"])
+    target = login_url(str(back.include_query_params(coba=1) if retry else back), state)
     if not target:
         return HTMLResponse("Sesi tidak valid.", status_code=401)
     resp = RedirectResponse(target, status_code=303)
@@ -1570,9 +1572,15 @@ def _page_guard(request: Request, token: str, state: str, admin: bool = False):
         return None
     if token:
         expected = request.cookies.get(STATE_COOKIE, "")
-        if not (expected and secrets.compare_digest(state, expected)) or verify_token(token) is None:
-            return _to_login(request)
-        resp = RedirectResponse(str(request.url.remove_query_params(["token", "state"])), status_code=303)
+        if not (expected and secrets.compare_digest(state.encode(), expected.encode())) or verify_token(token) is None:
+            if "coba" not in request.query_params:
+                return _to_login(request, retry=True)
+            return HTMLResponse(
+                '<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<title>Gagal masuk</title><body style="font-family:system-ui,sans-serif;max-width:26rem;margin:20vh auto;padding:0 1rem">'
+                '<h1>Gagal masuk</h1><p>Pastikan akun Anda sudah diverifikasi admin sekolah dan cookie browser aktif.</p>'
+                f'<p><a href="{request.url.path}?masuk=1">Coba lagi</a></p>', status_code=401)
+        resp = RedirectResponse(str(request.url.remove_query_params(["token", "state", "coba"])), status_code=303)
         resp.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", secure=request.url.scheme == "https")
         resp.delete_cookie(STATE_COOKIE)
         return resp
@@ -3056,4 +3064,5 @@ if __name__ == "__main__":
     # HOST=0.0.0.0 hanya di belakang firewall/reverse proxy. Pakai 1 worker: cache, rate limit, index ada di memori.
     uvicorn.run(app, host=os.getenv("HOST", "127.0.0.1"), port=port,
                 proxy_headers=os.getenv("TRUST_PROXY", "0") == "1", timeout_graceful_shutdown=10,
+                access_log=False,  # log akses mencatat ?token=<jwt> saat kembali dari login
                 forwarded_allow_ips="*" if os.getenv("TRUST_PROXY", "0") == "1" else None)

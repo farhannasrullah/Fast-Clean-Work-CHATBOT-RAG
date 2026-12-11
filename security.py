@@ -28,8 +28,9 @@ import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime
+from http.client import HTTPException as HttpProtocolError
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request as UrlRequest, urlopen
 
@@ -65,16 +66,20 @@ def _fetch_session(token: str) -> dict | None:
         with urlopen(req, timeout=5) as r:
             body = json.loads(r.read().decode("utf-8"))
     except HTTPError as e:
-        if e.code in (401, 403, 404):
+        if e.code in (401, 403):
             return None
         raise HTTPException(status_code=503, detail="Layanan login sedang bermasalah. Coba lagi sebentar.")
-    except (URLError, TimeoutError, ValueError):
+    except (OSError, HttpProtocolError, ValueError):  # termasuk timeout, DNS, dan koneksi putus di tengah
         raise HTTPException(status_code=503, detail="Layanan login tidak bisa dihubungi. Coba lagi sebentar.")
-    data = body.get("data", body) if isinstance(body, dict) else {}
-    user, profile = data.get("user") or {}, data.get("profile") or {}
+    data = body.get("data", body) if isinstance(body, dict) else None
+    user = data.get("user") if isinstance(data, dict) else None
+    profile = (data.get("profile") or {}) if user else {}
+    profile_id = (profile.get("profile_id") or user.get("user_id")) if user else None
+    if not profile_id:  # balasan rusak = backend bermasalah, bukan sesi habis
+        raise HTTPException(status_code=503, detail="Layanan login sedang bermasalah. Coba lagi sebentar.")
     if not user.get("is_verified"):
         return None
-    return {"profile_id": profile.get("profile_id") or user.get("user_id"), "role": user.get("role", ""),
+    return {"profile_id": str(profile_id), "role": user.get("role", ""),
             "name": profile.get("full_name") or user.get("email") or "",  # ditampilkan di panel akun
             "rooms": sorted({c["room_id"] for c in data.get("children") or [] if c.get("room_id")}),
             "children": [{"ids": ids, "name": c.get("child_name", "")} for c in data.get("children") or []

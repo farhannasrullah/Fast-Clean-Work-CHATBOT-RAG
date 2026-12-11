@@ -267,3 +267,20 @@ def test_public_chat_off_by_default_keeps_login_required(web, monkeypatch):
     client, _ = web
     monkeypatch.setattr(security, "PUBLIC_CHAT", False)
     assert client.post("/api/chat", json=QUESTION).status_code == 401
+
+
+def test_week_is_fetched_in_parallel_and_in_order(monkeypatch):
+    import io
+    import json
+    import threading
+
+    together = threading.Barrier(3, timeout=5)                # gagal bila hari diambil satu per satu
+
+    def fake(req, timeout):
+        together.wait()
+        day = req.full_url.split("date=")[1]
+        return io.BytesIO(json.dumps({"data": {"logs": [{"date": day}]}}).encode())
+    monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
+    monkeypatch.setattr(attendance, "urlopen", fake)
+    days = ["2026-11-23", "2026-11-24", "2026-11-25"]
+    assert [r["date"] for r in attendance._from_api(days, "tok")] == days
