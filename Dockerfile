@@ -11,11 +11,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 ENV FASTEMBED_CACHE=/app/.fastembed_cache
 RUN python -c "from fastembed import TextEmbedding; TextEmbedding('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', cache_dir='/app/.fastembed_cache')"
+COPY rag_quality.py .
+RUN python -c "from rag_quality import load_reranker; assert load_reranker('cross-encoder/mmarco-mMiniLMv2-L12-H384-v1')"
 
 # Container: dengarkan semua antarmuka. Di belakang proxy platform (Railway, Nginx) set TRUST_PROXY=1.
 ENV HOST=0.0.0.0
-# Dokumen, index, dan log di satu folder: pasang volume persisten di /data supaya tidak hilang saat redeploy.
-ENV DOCS_DIR=/data/docs INDEX_DIR=/data/.rag_index ARCHIVE_DIR=/data/docs_archive LOG_DIR=/data/logs
+# Tanpa volume: dokumen, riwayat chat, dan umpan balik ada di Firestore; dokumen dimuat ulang dan di-index saat start.
 
 COPY . .
 CMD ["python", "app.py"]

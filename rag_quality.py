@@ -15,7 +15,7 @@ Dependency TAMBAHAN (semuanya opsional; kalau tidak ada, fiturnya mati dengan pe
 
 .env opsional:
   HYBRID=1                    # 0 = vektor saja (untuk membandingkan di eval)
-  RERANK_MODEL=               # kosong = reranker mati; harus model yang didukung fastembed
+  RERANK_MODEL=cross-encoder/mmarco-mMiniLMv2-L12-H384-v1   # kosongkan untuk mematikan reranker
   OCR=1  OCR_LANG=ind+eng  OCR_DPI=200  OCR_MAX_PAGES=40
   ADMIN_WHATSAPP=6281234567890   # nomor admin (format 62...); kosong = tombol WhatsApp tidak muncul
   STRICT_CRITICAL=1              # 1 = topik biaya/jadwal/tanggal tanpa rujukan -> dialihkan ke admin
@@ -126,7 +126,11 @@ def hybrid_rank(dense: np.ndarray, bm25: np.ndarray | None, *, pool: int = 20, m
 # ============================================================
 class Reranker:
     def __init__(self, model_name: str) -> None:
+        from fastembed.common.model_description import ModelSource
         from fastembed.rerank.cross_encoder import TextCrossEncoder
+        if model_name not in {m["model"] for m in TextCrossEncoder.list_supported_models()}:  # mmarco: di luar daftar fastembed
+            TextCrossEncoder.add_custom_model(model=model_name, sources=ModelSource(hf=model_name),
+                                              model_file="onnx/model_quint8_avx2.onnx")
         print(f"[*] Memuat reranker: {model_name}")
         self.model = TextCrossEncoder(
             model_name,

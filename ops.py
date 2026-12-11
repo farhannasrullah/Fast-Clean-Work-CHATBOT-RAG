@@ -71,6 +71,8 @@ def setup_logging(log_dir: Path) -> None:
 
 def log_event(event: str, level: str = "info", **fields) -> None:
     _logger.log(getattr(logging, level.upper(), logging.INFO), event, extra={"fields": fields})
+    if event in STATS_EVENTS:
+        stats_buffer.append({"ts": _utc_now_iso(), "event": event, **{k: v for k, v in fields.items() if v is not None}})
 
 
 def clip_q(text: str, n: int = 200) -> str:
@@ -201,6 +203,8 @@ class FeedbackStore:
 # Statistik dashboard (dari log JSON dan feedback.jsonl)
 # ============================================================
 COUNTED_EVENTS = {"chat", "cache_hit", "smalltalk", "out_of_scope", "fresh_refused", "chat_error", "empty_answer"}
+STATS_EVENTS = COUNTED_EVENTS | {"model_fallback", "quota_skip", "prompt_guard"}  # semua yang dibaca _Tally
+stats_buffer: deque[dict] = deque(maxlen=5000)  # dikirim ke Firestore tiap menit (firestore_store.flush_stats)
 
 
 def _percentile(xs: list[float], p: float) -> float | None:
@@ -220,7 +224,7 @@ def _logged_question(r: dict) -> str | None:
     return q if isinstance(q, str) and not q.startswith("<") else None
 
 
-def _iter_log(log_dir: Path):
+def iter_log(log_dir: Path):
     """Baca app.log dan file rotasinya, urut dari lama ke baru."""
     rotated = sorted(log_dir.glob("app.log.*"),
                      key=lambda p: -int(p.suffix[1:]) if p.suffix[1:].isdigit() else 0)
@@ -306,13 +310,13 @@ def _feedback_summary(feedback: FeedbackStore, since: float) -> dict:
                             for f in down[-15:]][::-1]}
 
 
-def compute_stats(log_dir: Path, feedback: FeedbackStore, days: int = 7, tz_offset_hours: int = 7) -> dict:
+def compute_stats(rows, feedback: FeedbackStore, days: int = 7, tz_offset_hours: int = 7) -> dict:
     """Ringkasan N hari terakhir. Pertanyaan yang dialihkan ke admin = daftar dokumen yang perlu dilengkapi."""
     since = datetime.now(timezone.utc).timestamp() - days * 86400
     local = timezone(timedelta(hours=tz_offset_hours))
 
     t = _Tally()
-    for r in _iter_log(log_dir):
+    for r in rows:
         try:
             ts = datetime.fromisoformat(r["ts"])
         except (KeyError, ValueError, TypeError):

@@ -6,6 +6,8 @@ Koleksi:
   chat_feedback   umpan balik jawaban (belum ada di skema backend; field usulan)
   knowledge_base  metadata + isi file dokumen RAG (skema knowledgeBaseModelSchema backend). Isi file di field
                   content_base64 (<= 700 KB) atau subkoleksi chunks/ (file besar); index vektor tetap lokal
+  knowledge_archive  versi lama dan dokumen terhapus (bentuk sama dengan knowledge_base), bisa dipulihkan dari /admin
+  chat_stats      kejadian untuk statistik dasbor, satu dokumen per hari
 
 .env (kosong semua = Firestore nonaktif, aplikasi tetap jalan dengan penyimpanan lokal):
   FIREBASE_CREDENTIALS=path/serviceAccount.json        ATAU tiga variabel di bawah
@@ -15,6 +17,7 @@ Koleksi:
 Hapus otomatis 5 hari: aktifkan TTL policy Firestore pada field expire_at (sekali, di konsol atau):
   gcloud firestore fields ttls update expire_at --collection-group=chat_logs --enable-ttl --project=<id>
   gcloud firestore fields ttls update expire_at --collection-group=chat_feedback --enable-ttl --project=<id>
+  gcloud firestore fields ttls update expire_at --collection-group=chat_stats --enable-ttl --project=<id>
 """
 
 from __future__ import annotations
@@ -25,13 +28,15 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from google.cloud.firestore_v1 import ArrayUnion
 from google.cloud.firestore_v1.base_query import FieldFilter
 
-from ops import log_event
+from ops import log_event, stats_buffer
 
-FEEDBACK_DAYS = 90  # sama dengan rentang terpanjang dasbor
+STATS_DAYS = 90  # sama dengan rentang terpanjang dasbor
 RETENTION_DAYS = int(os.getenv("CHAT_RETENTION_DAYS", "5"))
 CHAT_LOGS, FEEDBACK, KNOWLEDGE = "chat_logs", "chat_feedback", "knowledge_base"
+ARCHIVE, STATS = "knowledge_archive", "chat_stats"
 KB_CHUNK = 700_000  # byte per dokumen: base64 ~933 KB, di bawah batas dokumen Firestore 1 MiB
 
 _db = None
@@ -42,12 +47,16 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def enabled() -> bool:
+    return _db is not None or any(os.getenv(k, "").strip() for k in ("FIREBASE_CREDENTIALS", "FIREBASE_PROJECT_ID"))
+
+
 def client():
     """Klien Firestore, atau None bila kredensial tidak diisi. Bisa diganti di test: firestore_store._db = fake."""
     global _db
     if _db is not None:
         return _db
-    if not (os.getenv("FIREBASE_CREDENTIALS", "").strip() or os.getenv("FIREBASE_PROJECT_ID", "").strip()):
+    if not enabled():
         return None
     with _lock:
         if _db is None:
@@ -147,7 +156,7 @@ class FirestoreFeedback:
 
     def add(self, rec: dict) -> None:
         now = _now()
-        doc = {"timestamp": now.isoformat(), **rec, "expire_at": now + timedelta(days=FEEDBACK_DAYS)}
+        doc = {"timestamp": now.isoformat(), **rec, "expire_at": now + timedelta(days=STATS_DAYS)}
         if _safe("feedback_failed", lambda db: db.collection(FEEDBACK).add(doc) or True) is None:
             self.fallback.add(rec)
 
@@ -157,6 +166,38 @@ class FirestoreFeedback:
             return [{"ts": r.get("timestamp"), **r} for r in reversed([d.to_dict() for d in q.stream()])]
         rows = _safe("feedback_read_failed", run)
         return rows if rows is not None else self.fallback.tail(n)
+
+
+# ---------------- chat_stats (dasbor) ----------------
+_flush_lock = threading.Lock()
+
+
+def flush_stats() -> None:
+    """Kirim kejadian statistik ke satu dokumen per hari (UTC): dasbor 7 hari cukup membaca 8 dokumen.
+    shortcut: satu dokumen maks 1 MiB (~3.000 kejadian/hari); pecah per jam bila penulisan mulai gagal."""
+    if not enabled():
+        return
+    with _flush_lock:
+        by_day: dict[str, list[dict]] = {}
+        while stats_buffer:
+            row = stats_buffer.popleft()
+            by_day.setdefault(row["ts"][:10], []).append(row)
+        for day, rows in by_day.items():
+            doc = {"rows": ArrayUnion(rows), "expire_at": _now() + timedelta(days=STATS_DAYS + 2)}
+            if _safe("stats_flush_failed", lambda db: db.collection(STATS).document(day).set(doc, merge=True) or True) is None:
+                stats_buffer.extendleft(reversed(rows))  # dicoba lagi menit berikutnya
+
+
+def stats_rows(days: int) -> list[dict] | None:
+    """Kejadian N hari terakhir. None = Firestore nonaktif/gagal (pemanggil memakai log lokal)."""
+    flush_stats()
+    ids = [(_now() - timedelta(days=i)).date().isoformat() for i in range(days + 1)]
+
+    def run(db):
+        coll = db.collection(STATS)
+        return [r for snap in db.get_all([coll.document(i) for i in ids]) if snap.exists
+                for r in snap.to_dict().get("rows", [])]
+    return _safe("stats_read_failed", run)
 
 
 # ---------------- knowledge_base ----------------
@@ -169,17 +210,18 @@ def _drop_chunks(ref) -> None:
         d.reference.delete()
 
 
-def kb_upsert(name: str, data: bytes, profile_id: str, status: str = "Menunggu Konfirmasi") -> None:
-    """Metadata + isi file. Potongan ditulis dulu, dokumen utama terakhir: dokumen utama ada = file lengkap."""
+def kb_upsert(name: str, data: bytes, profile_id: str, status: str = "Menunggu Konfirmasi",
+              coll: str = KNOWLEDGE) -> bool:
+    """Metadata + isi file. False = Firestore aktif tetapi gagal menyimpan. Potongan ditulis dulu, dokumen utama terakhir: dokumen utama ada = file lengkap."""
     fmt = os.path.splitext(name)[1].lstrip(".").upper()
     doc_id = _doc_id(name)
     doc = {"doc_id": doc_id, "profile_id": profile_id, "file_name": name,
-           "file_url": f"docs/{name}", "storage_path": f"firestore:{KNOWLEDGE}/{doc_id}", "file_size_bytes": len(data),
+           "file_url": f"docs/{name}", "storage_path": f"firestore:{coll}/{doc_id}", "file_size_bytes": len(data),
            "file_format": fmt or "TXT", "category": "umum",
            "embedding_status": status, "uploaded_at": _now().isoformat(), "chunk_count": 0}
 
     def run(db):
-        ref = db.collection(KNOWLEDGE).document(doc_id)
+        ref = db.collection(coll).document(doc_id)
         _drop_chunks(ref)                                   # versi lama bisa punya potongan lebih banyak
         if len(data) <= KB_CHUNK:
             doc["content_base64"] = base64.b64encode(data).decode("ascii")
@@ -190,13 +232,24 @@ def kb_upsert(name: str, data: bytes, profile_id: str, status: str = "Menunggu K
                     {"i": i, "data": base64.b64encode(part).decode("ascii")})
             doc["chunk_count"] = len(parts)
         ref.set(doc)
-    _safe("kb_write_failed", run)
+        return True
+    return _safe("kb_write_failed", run) is not None or not enabled()
 
 
-def kb_read(name: str) -> bytes | None:
+def kb_list(coll: str = KNOWLEDGE) -> list[dict] | None:
+    """Nama, ukuran, dan waktu tiap dokumen (tanpa isi). None = tidak bisa dibaca (atau Firestore nonaktif)."""
+    fields = ["file_name", "file_size_bytes", "uploaded_at"]
+
+    def run(db):
+        rows = [d.to_dict() for d in db.collection(coll).select(fields).stream()]
+        return [{k: r.get(k) for k in fields} for r in rows if r.get("file_name")]
+    return _safe("kb_list_failed", run)
+
+
+def kb_read(name: str, coll: str = KNOWLEDGE) -> bytes | None:
     """Isi file dari Firestore (untuk pemulihan dokumen). None bila tidak ada / Firestore mati."""
     def run(db):
-        ref = db.collection(KNOWLEDGE).document(_doc_id(name))
+        ref = db.collection(coll).document(_doc_id(name))
         snap = ref.get()
         if not snap.exists:
             return None
@@ -217,9 +270,10 @@ def kb_mark_synced(names: list[str]) -> None:
     _safe("kb_write_failed", run)
 
 
-def kb_delete(name: str) -> None:
+def kb_delete(name: str, coll: str = KNOWLEDGE) -> bool:
     def run(db):
-        ref = db.collection(KNOWLEDGE).document(_doc_id(name))
+        ref = db.collection(coll).document(_doc_id(name))
         _drop_chunks(ref)
         ref.delete()
-    _safe("kb_write_failed", run)
+        return True
+    return _safe("kb_write_failed", run) is not None or not enabled()

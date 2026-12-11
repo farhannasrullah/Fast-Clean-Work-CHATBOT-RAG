@@ -37,6 +37,9 @@ Presensi tidak membaca file `.env` sendiri; isi variabelnya di shell atau di pan
 | `POST /api/upload` (multipart `files`) | `x-admin-token` | 202 `{saved[], replaced[], skipped[], indexing:true}` |
 | `POST /api/upload?sync=1` | `x-admin-token` | menunggu index maks 40 dtk: 200 `indexing:false` (selesai; `unreadable[]` = file tersimpan tetapi isinya tidak terbaca), 202 `indexing:true` (belum selesai), 500 (index gagal) |
 | `DELETE /api/docs/{nama}` | `x-admin-token` | 202 `{deleted, indexing:true}`; file dipindah ke arsip |
+| `GET /api/archive` | `x-admin-token` | `[{file_name, file_size_bytes, uploaded_at}]`: versi lama dan dokumen terhapus |
+| `POST /api/archive/{nama}/restore` | `x-admin-token` | 202 `{restored, indexing:true}` |
+| `DELETE /api/archive/{nama}` | `x-admin-token` | `{deleted}`; permanen |
 | `POST /api/chat` | lihat bagian 4 | `{answer, sources[], escalate, wa_url, rid, ...}` |
 | `POST /api/chat/stream` | sama | SSE: `meta`, `delta`, `final`, `error` |
 | `GET /api/me` | sesi/Bearer SSO | `{sso, user: {name, role} \| null}` (panel akun); `null` = tamu/mode lokal; 401 + `login_url` bila login wajib dan belum masuk |
