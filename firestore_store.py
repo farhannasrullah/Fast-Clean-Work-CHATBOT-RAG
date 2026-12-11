@@ -14,6 +14,7 @@ Koleksi:
 
 Hapus otomatis 5 hari: aktifkan TTL policy Firestore pada field expire_at (sekali, di konsol atau):
   gcloud firestore fields ttls update expire_at --collection-group=chat_logs --enable-ttl --project=<id>
+  gcloud firestore fields ttls update expire_at --collection-group=chat_feedback --enable-ttl --project=<id>
 """
 
 from __future__ import annotations
@@ -28,9 +29,9 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 
 from ops import log_event
 
+FEEDBACK_DAYS = 90  # sama dengan rentang terpanjang dasbor
 RETENTION_DAYS = int(os.getenv("CHAT_RETENTION_DAYS", "5"))
 CHAT_LOGS, FEEDBACK, KNOWLEDGE = "chat_logs", "chat_feedback", "knowledge_base"
-KB_FORMATS = {"PDF", "DOCX", "DOC", "TXT", "MD"}  # enum backend; format lain dicatat apa adanya
 KB_CHUNK = 700_000  # byte per dokumen: base64 ~933 KB, di bawah batas dokumen Firestore 1 MiB
 
 _db = None
@@ -99,10 +100,15 @@ def log_chat(user: dict, question: str, answer: str, rid: str, conversation_id: 
     return _safe("chat_log_failed", run)
 
 
+def _alive(row: dict) -> bool:
+    """TTL Firestore bisa terlambat atau belum diaktifkan: yang kedaluwarsa tidak boleh ikut terbaca."""
+    return "expire_at" not in row or row["expire_at"] > _now()
+
+
 def chat_history(profile_id: str, limit: int = 200) -> list[dict]:
     def run(db):
-        rows = [d.to_dict() for d in db.collection(CHAT_LOGS)
-                .where(filter=FieldFilter("profile_id", "==", profile_id)).stream()]
+        rows = [r for d in db.collection(CHAT_LOGS)
+                .where(filter=FieldFilter("profile_id", "==", profile_id)).stream() if _alive(r := d.to_dict())]
         rows.sort(key=lambda r: r.get("timestamp", ""))
         return [{k: r.get(k) for k in ("chat_id", "conversation_id", "user_query", "ai_response", "timestamp")}
                 for r in rows[-limit:]]
@@ -127,7 +133,7 @@ def recent_chats(limit: int = 200) -> list[dict]:
     """Untuk endpoint data admin (A2): log terbaru semua pengguna, tanpa expire_at."""
     def run(db):
         q = db.collection(CHAT_LOGS).order_by("timestamp", direction="DESCENDING").limit(limit)
-        return [{k: v for k, v in d.to_dict().items() if k != "expire_at"} for d in q.stream()]
+        return [{k: v for k, v in r.items() if k != "expire_at"} for d in q.stream() if _alive(r := d.to_dict())]
     return _safe("chat_recent_failed", run, [])
 
 
@@ -140,7 +146,8 @@ class FirestoreFeedback:
         self.fallback = fallback
 
     def add(self, rec: dict) -> None:
-        doc = {"timestamp": _now().isoformat(), **rec}
+        now = _now()
+        doc = {"timestamp": now.isoformat(), **rec, "expire_at": now + timedelta(days=FEEDBACK_DAYS)}
         if _safe("feedback_failed", lambda db: db.collection(FEEDBACK).add(doc) or True) is None:
             self.fallback.add(rec)
 
@@ -168,7 +175,7 @@ def kb_upsert(name: str, data: bytes, profile_id: str, status: str = "Menunggu K
     doc_id = _doc_id(name)
     doc = {"doc_id": doc_id, "profile_id": profile_id, "file_name": name,
            "file_url": f"docs/{name}", "storage_path": f"firestore:{KNOWLEDGE}/{doc_id}", "file_size_bytes": len(data),
-           "file_format": fmt if fmt in KB_FORMATS else fmt or "TXT", "category": "umum",
+           "file_format": fmt or "TXT", "category": "umum",
            "embedding_status": status, "uploaded_at": _now().isoformat(), "chunk_count": 0}
 
     def run(db):

@@ -32,14 +32,14 @@ Presensi tidak membaca file `.env` sendiri; isi variabelnya di shell atau di pan
 | Endpoint | Auth | Balasan |
 |---|---|---|
 | `GET /api/health` | – | `{status, index, firestore, chunks}`; 503 bila rusak |
-| `GET /api/docs?limit=200&days=7` | `x-admin-token` | `{files[], file_info[{name,size,modified}], chunks, state, chat_logs[], stats}` |
+| `GET /api/docs?limit=200&days=7` | `x-admin-token` | `{files[], file_info[{name,size,modified}], chunks, state, unreadable[], chat_logs[], stats}`; `chat_logs` dan `stats` di-cache 10 menit. Untuk cek kesehatan pakai `/api/health` |
 | `GET /api/docs/{nama}` | `x-admin-token` | file asli |
 | `POST /api/upload` (multipart `files`) | `x-admin-token` | 202 `{saved[], replaced[], skipped[], indexing:true}` |
-| `POST /api/upload?sync=1` | `x-admin-token` | menunggu index maks 40 dtk: 200 `indexing:false` (selesai), 202 `indexing:true` (belum selesai), 500 (index gagal) |
+| `POST /api/upload?sync=1` | `x-admin-token` | menunggu index maks 40 dtk: 200 `indexing:false` (selesai; `unreadable[]` = file tersimpan tetapi isinya tidak terbaca), 202 `indexing:true` (belum selesai), 500 (index gagal) |
 | `DELETE /api/docs/{nama}` | `x-admin-token` | 202 `{deleted, indexing:true}`; file dipindah ke arsip |
 | `POST /api/chat` | lihat bagian 4 | `{answer, sources[], escalate, wa_url, rid, ...}` |
 | `POST /api/chat/stream` | sama | SSE: `meta`, `delta`, `final`, `error` |
-| `GET /api/me` | sesi/Bearer SSO | `{sso, user: {name, role} \| null}` (panel akun) |
+| `GET /api/me` | sesi/Bearer SSO | `{sso, user: {name, role} \| null}` (panel akun); `null` = tamu/mode lokal; 401 + `login_url` bila login wajib dan belum masuk |
 | `POST /logout` | – | hapus sesi chatbot saja; ditolak dari situs lain |
 
 Isi `chat_logs[]`: `chat_id, profile_id, room_id, category, user_query, ai_response, timestamp, conversation_id, rid`.
@@ -62,7 +62,9 @@ Batas per IP: `/api/docs` 60/menit; unggah dan hapus 10/menit (berlaku juga untu
 1. Layanan AI mengarahkan ke `<MAIN_WEB_LOGIN_URL>?redirect=<url-kembali>&state=<acak>`.
 2. Setelah login, web utama mengarahkan ke `<url-kembali>?token=<jwt>&state=<sama>`.
 3. Layanan AI memanggil `GET AUTH_VERIFY_URL` dengan `Authorization: Bearer <jwt>` dan mengharapkan
-   `{success, data: {user: {user_id, role, is_verified}, profile: {profile_id}, children: [{room_id}]}}`.
+   `{success, data: {user: {user_id, email, role, is_verified}, profile: {profile_id, full_name}, children: [{room_id, child_id, nis, child_name}]}}`.
+   Nama panel akun: `full_name`, bila kosong `email`. Presensi wali murid butuh `child_id` dan/atau `nis`.
+   `role` yang dikenali: `admin`, `teacher`, dan yang berawalan `parent` atau `wali`.
 
 Web utama harus memeriksa bahwa `redirect` termasuk daftar alamat layanan AI sebelum menempelkan token.
 
@@ -78,7 +80,8 @@ Status 29 November 2026. "Selesai, belum rilis" = ada di worktree `sso-ai-micros
 - [ ] `x-admin-token` pada `GET /api/docs`: selesai, belum rilis (produksi masih 401).
 - [ ] Token pengguna diteruskan ke `POST /api/chat`: selesai, belum rilis.
 - [ ] Login `redirect` + `state` (`POST /api/auth/sso/authorize`): selesai, belum rilis. Isi `AUTH_VERIFY_URL`
-  di layanan AI **setelah** ini rilis.
+  di layanan AI **setelah** ini **dan** penerusan token di atas rilis; kalau tidak, chat dari web utama dibalas 401.
+- [ ] Cek kesehatan chatbot: pakai `GET /api/health`, bukan `/api/docs` (tiap `/api/docs` bisa membaca Firestore).
 - [ ] Sediakan endpoint penerima profil dari presensi (`PROFILE_SYNC_URL`); `/api/profile/{id}` belum ada.
 - [ ] Bila akun guru mau disinkron: panggil `POST /api/guru/sync`.
 - [x] `room_id` kelas: `room-kelas-a`, `room-kelas-b` (sesuai data seed backend dan bawaan presensi).

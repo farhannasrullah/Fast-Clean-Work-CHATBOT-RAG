@@ -90,11 +90,12 @@ def _is_network_error(e: Exception) -> bool:
 
 
 def is_retryable(e: Exception) -> bool:
-    """Error sementara (jaringan, timeout, 429, 5xx) dicoba ulang; 400/401/404 tidak."""
+    """Error sementara (jaringan, 429, 5xx) dicoba ulang; 400/401/404 tidak."""
     code = getattr(e, "status_code", None)
     if isinstance(code, int):
         return code in RETRY_STATUS or code >= 500
-    return _is_network_error(e)
+    # timeout sudah menunggu penuh: langsung pindah model, jangan menunggu selama itu lagi
+    return _is_network_error(e) and not (isinstance(e, TimeoutError) or type(e).__name__ == "APITimeoutError")
 
 
 def _retry_after(e: Exception) -> float | None:
