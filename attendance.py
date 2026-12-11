@@ -1,7 +1,7 @@
 """
 attendance.py: menjawab pertanyaan presensi dari data, tanpa LLM dan tanpa cache.
 
-Akses: orang tua hanya anaknya, guru/admin semua murid, publik (tanpa login) tidak mendapat data.
+Akses: orang tua hanya anaknya, guru hanya kelasnya, admin semua murid, publik tidak mendapat data.
 Sumber (isi salah satu atau keduanya; kosong semua = fitur mati, pertanyaan dijawab dari dokumen seperti biasa):
   ATTENDANCE_FIREBASE_CREDENTIALS atau ATTENDANCE_FIREBASE_PROJECT_ID/_CLIENT_EMAIL/_PRIVATE_KEY
       Firestore milik layanan presensi wajah (koleksi ATTENDANCE_COLLECTION, bawaan attendance_logs)
@@ -203,6 +203,9 @@ def reply(question: str, user: dict | None, token: str, today: date | None = Non
     staff = role in ("teacher", "admin")
     if not staff and not role.startswith(("parent", "wali")):
         return _say("Akun ini tidak punya akses ke data kehadiran.")
+    rooms = set(user.get("rooms") or []) if role == "teacher" else set()
+    if role == "teacher" and not rooms:
+        return _say("Kelas Anda belum tersedia pada profil. Silakan hubungi admin sekolah.")
     children = [] if staff else user.get("children") or []
     if not staff and not children:
         return _say("Akun Anda belum terhubung dengan data anak. Silakan hubungi admin sekolah.")
@@ -214,6 +217,8 @@ def reply(question: str, user: dict | None, token: str, today: date | None = Non
     rows, ok = _gather(dates, token)
     if not any(ok.values()):
         return _say("Data kehadiran belum bisa diambil. Silakan coba lagi sebentar.")
+    if role == "teacher":
+        rows = [row for row in rows if row.get("room_id") in rooms]
     q = question.lower()
     late_only = bool(re.search(r"\b(telat|terlambat)\b", q))
     out: list[str] = []
