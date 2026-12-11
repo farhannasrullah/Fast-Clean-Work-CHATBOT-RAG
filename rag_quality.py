@@ -144,7 +144,7 @@ class Reranker:
             return [float(s) for s in self.model.rerank(query, texts, batch_size=4)]
 
 def load_reranker(model_name: str) -> Reranker | None:
-    if not model_name:
+    if model_name in ("", "off"):
         return None
     try:
         return Reranker(model_name)
