@@ -91,3 +91,9 @@ Status 29 November 2026. "Selesai, belum rilis" = ada di worktree `sso-ai-micros
 
 Belum didukung chatbot: field `no_docs` pada respons `/api/chat` yang dibaca backend (sinkron otomatis dokumen lokal
 tidak pernah terpicu).
+
+## 6. Identitas presensi lintas layanan
+
+Presensi Wajah menulis attendance_logs.child_id memakai NIS. Web utama mencocokkan catatan presensi hanya dengan ID anak atau NIS yang unik, lalu mengembalikan child_id kanonis web beserta nis dan child_name. Wali dan guru difilter memakai ID anak atau room_id; nama hanya untuk tampilan, bukan pencocokan identitas.
+
+Chatbot sebaiknya memakai ATTENDANCE_API_URL ke endpoint GET /api/attendance agar token Bearer pengguna dan pembatasan akses web utama tetap berlaku. Cadangan Firestore chatbot juga harus memeriksa child_id atau nis. Ringkasan GET /api/data tidak boleh dipasangkan ke data anak lewat nama; panggilan server-ke-server dengan X-Pin valid menyertakan `present[].id` dari registri wajah, sedangkan respons SSO pengguna tetap tanpa NIS.

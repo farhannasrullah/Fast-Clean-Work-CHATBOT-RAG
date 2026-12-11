@@ -1,4 +1,4 @@
-"""Presensi lewat chat: orang tua hanya anaknya, guru/admin semua murid, publik tanpa data. Jalankan: pytest"""
+"""Presensi lewat chat: orang tua hanya anaknya, guru hanya kelasnya, publik tanpa data. Jalankan: pytest"""
 
 from datetime import date
 from types import SimpleNamespace
@@ -15,10 +15,13 @@ TODAY = date(2026, 11, 26)  # Kamis
 PARENT = {"profile_id": "p-wali", "role": "parent", "rooms": [],
           "children": [{"ids": ["child-1", "1001"], "name": "Budi Santoso"}]}
 TEACHER = {"profile_id": "p-guru", "role": "teacher", "rooms": ["room-kelas-a"], "children": []}
+TEACHER_B = {"profile_id": "p-guru-b", "role": "teacher", "rooms": ["room-kelas-b"], "children": []}
 
 
 def row(child_id, name, day="2026-11-26", status="HADIR", jam="07:05:00", **extra):
-    return {"child_id": child_id, "nama": name, "date": day, "status": status, "check_in_time": jam, **extra}
+    room_id = extra.pop("room_id", "room-kelas-a" if child_id == "1001" else "room-kelas-b")
+    return {"child_id": child_id, "nama": name, "date": day, "status": status, "check_in_time": jam,
+            "room_id": room_id, **extra}
 
 
 @pytest.fixture
@@ -99,13 +102,13 @@ def test_parent_without_linked_child_sees_nothing(store):
     assert "belum terhubung" in text and "Budi" not in text
 
 
-def test_teacher_sees_every_child(store):
+def test_teacher_sees_only_children_in_own_class(store):
     text = ask("siapa yang hadir hari ini?", TEACHER)
-    assert "Budi" in text and "Citra" in text
+    assert "Budi" in text and "Citra" not in text
 
 
 def test_teacher_late_list_and_name_filter(store):
-    late = ask("siapa yang telat hari ini?", TEACHER)
+    late = ask("siapa yang telat hari ini?", TEACHER_B)
     assert "Citra" in late and "Budi" not in late
     one = ask("apakah Budi sudah absen hari ini?", TEACHER)
     assert "Budi" in one and "Citra" not in one
@@ -151,6 +154,15 @@ def test_backend_rows_are_still_scoped_for_parents(store, monkeypatch):
     assert "Eko" not in ask("absen anak saya hari ini", PARENT)
 
 
+def test_parent_does_not_match_another_child_by_same_name(store, monkeypatch):
+    monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
+    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [
+        {"child_id": "child-9", "nis": "9999", "child_name": "Budi Santoso",
+         "date": "2026-11-26", "status": "IZIN"}])
+    text = ask("absen anak saya hari ini", PARENT)
+    assert text.count("Budi Santoso") == 1 and "Izin" not in text
+
+
 def _down(*_):
     raise OSError("mati")
 
@@ -171,8 +183,15 @@ def test_all_sources_down_never_claims_absence(store, monkeypatch):
 def test_teacher_limited_to_own_class_when_only_backend_answers(store, monkeypatch):
     monkeypatch.setattr(attendance, "_from_firestore", _down)
     monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
-    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [row("1001", "Budi Santoso")])
-    assert "kelas yang Anda ampu" in ask("siapa yang hadir hari ini?", TEACHER)
+    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [
+        row("1001", "Budi Santoso"), row("1002", "Citra Dewi")])
+    text = ask("siapa yang hadir hari ini?", TEACHER)
+    assert "Budi" in text and "Citra" not in text and "kelas yang Anda ampu" in text
+
+
+def test_teacher_without_class_scope_fails_closed(store):
+    text = ask("siapa yang hadir hari ini?", {**TEACHER, "rooms": []})
+    assert "kelas belum tersedia" in text and "Budi" not in text and "Citra" not in text
 
 
 def test_api_call_sends_user_token_and_reads_logs(monkeypatch):
@@ -202,6 +221,16 @@ def test_session_includes_linked_children(monkeypatch):
     monkeypatch.setattr(security, "AUTH_VERIFY_URL", "http://backend.test/api/auth/me")
     monkeypatch.setattr(security, "urlopen", lambda req, timeout: io.BytesIO(body))
     assert security._fetch_session("t")["children"] == [{"ids": ["child-1", "1001"], "name": "Budi"}]
+
+
+def test_teacher_session_includes_its_class_room(monkeypatch):
+    import io
+    body = (b'{"data":{"user":{"is_verified":true,"role":"teacher","user_id":"u","class_group":"TK-B"},'
+            b'"profile":{"profile_id":"p","class_group":"TK-B"},'
+            b'"children":[{"child_id":"c","room_id":"room-kelas-a"}]}}')
+    monkeypatch.setattr(security, "AUTH_VERIFY_URL", "http://backend.test/api/auth/me")
+    monkeypatch.setattr(security, "urlopen", lambda req, timeout: io.BytesIO(body))
+    assert security._fetch_session("t")["rooms"] == ["room-kelas-b"]
 
 
 # ---------------- lewat endpoint chat ----------------

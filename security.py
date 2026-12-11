@@ -74,9 +74,20 @@ def _fetch_session(token: str) -> dict | None:
     user, profile = data.get("user") or {}, data.get("profile") or {}
     if not user.get("is_verified"):
         return None
+    class_group = profile.get("class_group") or user.get("class_group") or data.get("class_group")
+    room_id = (profile.get("room_id") or user.get("room_id") or data.get("room_id") or
+               {"TK-A": "room-kelas-a", "TK-B": "room-kelas-b"}.get(class_group))
+    rooms = set()
+    if user.get("role") == "teacher":
+        if room_id:
+            rooms.add(room_id)
+    else:
+        rooms = {c["room_id"] for c in data.get("children") or [] if c.get("room_id")}
+        if room_id:
+            rooms.add(room_id)
     return {"profile_id": profile.get("profile_id") or user.get("user_id"), "role": user.get("role", ""),
             "name": profile.get("full_name") or user.get("email") or "",  # ditampilkan di panel akun
-            "rooms": sorted({c["room_id"] for c in data.get("children") or [] if c.get("room_id")}),
+            "rooms": sorted(rooms),
             "children": [{"ids": ids, "name": c.get("child_name", "")} for c in data.get("children") or []
                          if (ids := [str(c[k]) for k in ("child_id", "nis") if c.get(k)])]}
 
