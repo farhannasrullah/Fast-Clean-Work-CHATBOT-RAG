@@ -499,6 +499,7 @@ class Embedder:
             model_name,
             threads=n_threads or None,
             cache_dir=os.getenv("FASTEMBED_CACHE", ".fastembed_cache"),
+            enable_cpu_mem_arena=False,  # hemat ~200 MB RAM: server kecil mati kehabisan memori
         )
         self.use_e5_prefix = "e5" in model_name.lower()  # E5 butuh prefix query:/passage:
         self._qcache: dict[str, np.ndarray] = {}
@@ -506,7 +507,7 @@ class Embedder:
         self._qmax = int(os.getenv("QUERY_EMB_CACHE", "1024"))
 
     def _encode(self, texts: list[str]) -> np.ndarray:
-        vecs = np.asarray(list(self.model.embed(texts, batch_size=32)), dtype=np.float32)
+        vecs = np.asarray(list(self.model.embed(texts, batch_size=4)), dtype=np.float32)
         norms = np.linalg.norm(vecs, axis=1, keepdims=True)
         return vecs / np.maximum(norms, 1e-12)
 

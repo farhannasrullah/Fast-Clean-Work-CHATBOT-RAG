@@ -135,12 +135,13 @@ class Reranker:
         self.model = TextCrossEncoder(
             model_name,
             cache_dir=os.getenv("FASTEMBED_CACHE", ".fastembed_cache"),
+            enable_cpu_mem_arena=False,
         )
         self._lock = threading.Lock()  # satu inferensi pada satu waktu
 
     def rerank(self, query: str, texts: list[str]) -> list[float]:
         with self._lock:
-            return [float(s) for s in self.model.rerank(query, texts)]
+            return [float(s) for s in self.model.rerank(query, texts, batch_size=4)]
 
 def load_reranker(model_name: str) -> Reranker | None:
     if not model_name:
