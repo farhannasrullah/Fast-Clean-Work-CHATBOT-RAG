@@ -358,8 +358,13 @@ def test_fetch_session_parses_backend_response(monkeypatch):
     assert security._fetch_session("tok") == {"profile_id": "p1", "role": "parent_tk_a", "rooms": ["room-kelas-a"],
                                               "children": [], "name": "a@x.test"}       # tanpa nama: pakai email
     ok["data"]["profile"]["full_name"] = "Ibu Sari"
+    ok["data"]["profile"].update({"phone_number": "081234", "version": "v2"})
     reply(ok)
-    assert security._fetch_session("tok")["name"] == "Ibu Sari"
+    session = security._fetch_session("tok")
+    assert session["name"] == "Ibu Sari" and session["profile_id"] == "p1" and session["role"] == "parent_tk_a"
+    ok["data"]["profile"].update({"version": "v3", "phone_number": "089999"})
+    reply(ok)
+    assert security._fetch_session("tok") == session
     ok["data"]["user"]["is_verified"] = False
     reply(ok)
     assert security._fetch_session("tok") is None                       # akun belum diverifikasi admin

@@ -144,7 +144,19 @@ def test_backend_rows_override_firestore_without_duplicates(store, monkeypatch):
         {"child_id": "child-1", "nis": "1001", "child_name": "Budi Santoso", "date": "2026-11-26",
          "status": "IZIN", "check_in_time": None}])
     text = ask("absen anak saya hari ini", PARENT)
-    assert text.count("Budi") == 1 and "Izin" in text
+    assert text.count("Budi") == 1 and "Izin" in text and "07:05" not in text
+
+
+@pytest.mark.parametrize("field", ["check_in_time", "check_out_time"])
+def test_backend_null_clears_time_but_missing_field_preserves_it(store, monkeypatch, field):
+    monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
+    monkeypatch.setattr(attendance, "_from_firestore", lambda dates: [
+        {"child_id": "1001", "date": "2026-11-26", field: "07:05:00"}])
+    backend = {"child_id": "1001", "date": "2026-11-26", field: None}
+    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [backend])
+    assert attendance._gather(["2026-11-26"], "tok")[0][0][field] is None
+    del backend[field]
+    assert attendance._gather(["2026-11-26"], "tok")[0][0][field] == "07:05:00"
 
 
 def test_backend_rows_are_still_scoped_for_parents(store, monkeypatch):
@@ -180,6 +192,22 @@ def test_all_sources_down_never_claims_absence(store, monkeypatch):
     assert "belum bisa diambil" in text and "belum ada catatan" not in text
 
 
+def test_both_sources_down_never_claims_absence(store, monkeypatch):
+    monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
+    monkeypatch.setattr(attendance, "_from_firestore", _down)
+    monkeypatch.setattr(attendance, "_from_api", _down)
+    text = ask("absen anak saya hari ini", PARENT)
+    assert "belum bisa diambil" in text and "belum ada catatan" not in text
+
+
+def test_firestore_down_is_reported_as_incomplete(store, monkeypatch):
+    monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
+    monkeypatch.setattr(attendance, "_from_firestore", _down)
+    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [row("1001", "Budi")])
+    text = ask("absen anak saya hari ini", PARENT)
+    assert "07:05" in text and "belum lengkap" in text
+
+
 def test_teacher_limited_to_own_class_when_only_backend_answers(store, monkeypatch):
     monkeypatch.setattr(attendance, "_from_firestore", _down)
     monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
@@ -191,7 +219,7 @@ def test_teacher_limited_to_own_class_when_only_backend_answers(store, monkeypat
 
 def test_teacher_without_class_scope_fails_closed(store):
     text = ask("siapa yang hadir hari ini?", {**TEACHER, "rooms": []})
-    assert "kelas belum tersedia" in text and "Budi" not in text and "Citra" not in text
+    assert "Kelas Anda belum tersedia" in text and "Budi" not in text and "Citra" not in text
 
 
 def test_api_call_sends_user_token_and_reads_logs(monkeypatch):
@@ -205,6 +233,20 @@ def test_api_call_sends_user_token_and_reads_logs(monkeypatch):
     monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
     assert attendance._from_api(["2026-11-26"], "jwt-1") == [{"child_id": "c", "date": "2026-11-26"}]
     assert seen == [("http://backend.test/api/attendance?date=2026-11-26", "Bearer jwt-1")]
+
+
+@pytest.mark.parametrize("logs", ["", {}, [None]])
+def test_invalid_api_logs_are_reported_as_unavailable(monkeypatch, logs):
+    import io
+    import json
+
+    monkeypatch.setattr(attendance, "_db", None)
+    monkeypatch.setattr(attendance, "_configured_firestore", lambda: False)
+    monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
+    monkeypatch.setattr(attendance, "urlopen", lambda req, timeout: io.BytesIO(
+        json.dumps({"data": {"logs": logs}}).encode()))
+    text = ask("absen anak saya hari ini", PARENT)
+    assert "belum bisa diambil" in text and "belum ada catatan" not in text
 
 
 def test_attendance_turns_are_removed_before_reaching_the_llm(store):
@@ -229,8 +271,19 @@ def test_teacher_session_includes_its_class_room(monkeypatch):
             b'"profile":{"profile_id":"p","class_group":"TK-B"},'
             b'"children":[{"child_id":"c","room_id":"room-kelas-a"}]}}')
     monkeypatch.setattr(security, "AUTH_VERIFY_URL", "http://backend.test/api/auth/me")
+    monkeypatch.setenv("ROOM_TK_B", "room-kelas-b")
     monkeypatch.setattr(security, "urlopen", lambda req, timeout: io.BytesIO(body))
     assert security._fetch_session("t")["rooms"] == ["room-kelas-b"]
+
+
+def test_teacher_class_uses_configured_room_id(monkeypatch):
+    import io
+    body = (b'{"data":{"user":{"is_verified":true,"role":"teacher","user_id":"u"},'
+            b'"profile":{"class_group":"TK-A"}}}')
+    monkeypatch.setenv("ROOM_TK_A", "custom-room-a")
+    monkeypatch.setattr(security, "AUTH_VERIFY_URL", "http://backend.test/api/auth/me")
+    monkeypatch.setattr(security, "urlopen", lambda req, timeout: io.BytesIO(body))
+    assert security._fetch_session("t")["rooms"] == ["custom-room-a"]
 
 
 # ---------------- lewat endpoint chat ----------------

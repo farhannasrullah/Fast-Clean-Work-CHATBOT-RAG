@@ -114,7 +114,10 @@ def _from_api(dates: list[str], token: str) -> list[dict]:
         req = Request(f"{API_URL}?date={day}",
                       headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
         with urlopen(req, timeout=8) as r:
-            return json.loads(r.read().decode("utf-8"))["data"]["logs"]
+            logs = json.loads(r.read().decode("utf-8"))["data"]["logs"]
+        if not isinstance(logs, list) or any(not isinstance(row, dict) for row in logs):
+            raise ValueError("Respons presensi tidak valid")
+        return logs
 
     with ThreadPoolExecutor(max_workers=len(dates)) as pool:  # "minggu ini": 7 x 8 detik bila berurutan
         return [row for rows in pool.map(fetch, dates) for row in rows]
@@ -147,7 +150,8 @@ def _gather(dates: list[str], token: str) -> tuple[list[dict], dict[str, bool]]:
                 continue
             day = row.get("date")
             key = next(((day, i) for i in ids if (day, i) in merged), (day, ids[0]))
-            merged[key] = {**merged.get(key, {}), **{k: v for k, v in row.items() if v not in (None, "", "-")}}
+            merged[key] = {**merged.get(key, {}), **{k: v for k, v in row.items()
+                           if v not in (None, "", "-") or (name == "backend" and k in ("check_in_time", "check_out_time") and v is None)}}
     return list(merged.values()), ok
 
 

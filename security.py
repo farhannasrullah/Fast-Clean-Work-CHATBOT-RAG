@@ -84,7 +84,8 @@ def _fetch_session(token: str) -> dict | None:
         profile.get("room_id")
         or user.get("room_id")
         or data.get("room_id")
-        or {"TK-A": "room-kelas-a", "TK-B": "room-kelas-b"}.get(class_group)
+        or {"TK-A": os.getenv("ROOM_TK_A", "room-kelas-a"),
+            "TK-B": os.getenv("ROOM_TK_B", "room-kelas-b")}.get(class_group)
     )
     rooms = set()
     if user.get("role") == "teacher":
