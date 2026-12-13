@@ -8,6 +8,7 @@ Isi:
   - IndexStatus               : status indexing yang aman dibaca banyak thread
   - FeedbackStore             : simpan umpan balik pengguna ke feedback.jsonl
   - compute_stats             : ringkasan pemakaian untuk dashboard admin
+  - faq_upsert / faq_lookup   : dokumen jawaban admin (halaman /admin/perbaiki)
 
 .env opsional:
   LOG_DIR=logs
@@ -218,6 +219,60 @@ def _norm_question(q: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", q.lower())).strip()
 
 
+# ============================================================
+# Dokumen FAQ: jawaban admin untuk pertanyaan yang tidak terjawab / dinilai kurang tepat
+# ============================================================
+FAQ_NAME = "faq-perbaikan.md"
+_ASKED, _DATED = "Juga ditanyakan: ", "Diperbarui: "
+
+
+def _faq_parts(text: str) -> list[str]:
+    return re.split(r"(?m)^(?=#{1,2} )", text)
+
+
+def _faq_entry(part: str) -> dict:
+    question, _, body = part[3:].partition("\n")
+    lines = body.strip().splitlines()
+    return {"question": question.strip(),
+            "answer": "\n".join(x for x in lines if not x.startswith((_ASKED, _DATED))).strip(),
+            "asked": [x[len(_ASKED):] for x in lines if x.startswith(_ASKED)]}
+
+
+def _faq_keys(entry: dict) -> set[str]:
+    return {_norm_question(q) for q in [entry["question"], *entry["asked"]]}
+
+
+def faq_lookup(text: str) -> dict[str, dict]:
+    """Pertanyaan (dinormalkan) -> entri, termasuk variasi pertanyaan aslinya."""
+    entries = [_faq_entry(p) for p in _faq_parts(text) if p.startswith("## ")]
+    return {key: e for e in entries for key in _faq_keys(e)}
+
+
+def faq_upsert(text: str, question: str, answer: str, asked: str, date: str) -> str:
+    """Tambah atau ganti satu tanya-jawab; bagian lain (termasuk tulisan tangan admin) dibiarkan."""
+    question = " ".join(question.split()).lstrip("# ")
+    answer = re.sub(r"(?m)^[ \t]*#+[ \t]*", "", answer.strip())  # tidak boleh memulai entri baru
+    keys = {_norm_question(question), _norm_question(asked)} - {""}
+    parts, variants, at = [], [asked], None
+    for part in _faq_parts(text or "# Jawaban Sekolah\n"):
+        if part.startswith("## "):
+            entry = _faq_entry(part)
+            if keys & _faq_keys(entry):
+                variants += [entry["question"], *entry["asked"]]
+                at = len(parts) if at is None else at
+                continue
+        if part.strip():
+            parts.append(part.rstrip() + "\n\n")
+    seen, also = {_norm_question(question), ""}, []
+    for v in (" ".join(v.split()) for v in variants):
+        if _norm_question(v) not in seen:
+            seen.add(_norm_question(v))
+            also.append(_ASKED + v)
+    block = "\n".join([f"## {question}", answer, *also, _DATED + date]) + "\n\n"
+    parts.insert(len(parts) if at is None else at, block)
+    return "".join(parts).rstrip() + "\n"
+
+
 def _logged_question(r: dict) -> str | None:
     """Isi pertanyaan dari log; None bila tidak dicatat (formatnya '<n karakter>')."""
     q = r.get("q")
@@ -306,8 +361,8 @@ def _feedback_summary(feedback: FeedbackStore, since: float) -> dict:
               if f.get("ts") and datetime.fromisoformat(f["ts"]).timestamp() >= since]
     down = [f for f in recent if f.get("rating") == "down"]
     return {"up": sum(f.get("rating") == "up" for f in recent), "down": len(down),
-            "recent_down": [{"ts": f.get("ts"), "q": f.get("q"), "comment": f.get("comment")}
-                            for f in down[-15:]][::-1]}
+            "recent_down": [{"ts": f.get("ts"), "q": f.get("q"), "a": f.get("a"), "comment": f.get("comment")}
+                            for f in down[-50:]][::-1]}
 
 
 def compute_stats(rows, feedback: FeedbackStore, days: int = 7, tz_offset_hours: int = 7) -> dict:
@@ -347,6 +402,6 @@ def compute_stats(rows, feedback: FeedbackStore, days: int = 7, tz_offset_hours:
         "guard": dict(t.guard),
         "feedback": _feedback_summary(feedback, since),
         "top_questions": [{"q": q, "n": n} for q, n in t.asked_q.most_common(15)],
-        "top_escalated": [{"q": q, "n": n} for q, n in t.escalated_q.most_common(15)],
+        "top_escalated": [{"q": q, "n": n} for q, n in t.escalated_q.most_common(50)],
         "questions_logged": LOG_QUESTIONS,
     }

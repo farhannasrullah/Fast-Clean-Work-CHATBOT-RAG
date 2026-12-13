@@ -27,6 +27,7 @@ import hashlib
 import json
 import math
 import re
+from datetime import date, timedelta
 import os
 import sys
 import threading
@@ -311,8 +312,9 @@ def _ocr_libs():
 
 
 def ocr_pages(path: Path, pages: list[int], cache_dir: Path, lang: str = "ind+eng",
-              dpi: int = 200, max_pages: int = 40) -> dict[int, str]:
-    """OCR halaman (nomor 1-based) dari PDF. Hasil di-cache per isi file, jadi re-index tidak mengulang OCR."""
+              dpi: int = 200, max_pages: int = 40, skipped: list[int] | None = None) -> dict[int, str]:
+    """OCR halaman (nomor 1-based) dari PDF. Hasil di-cache per isi file, jadi re-index tidak mengulang OCR.
+    skipped: diisi nomor halaman yang tidak dibaca karena melewati max_pages."""
     if not pages:
         return {}
     libs = _ocr_libs()
@@ -338,7 +340,10 @@ def ocr_pages(path: Path, pages: list[int], cache_dir: Path, lang: str = "ind+en
         except Exception:
             cache = {}
 
-    todo = [p for p in pages if str(p) not in cache][:max_pages]
+    pending = [p for p in pages if str(p) not in cache]
+    todo = pending[:max_pages]
+    if skipped is not None:
+        skipped.extend(pending[max_pages:])
     if todo:
         print(f"[*] OCR {path.name}: {len(todo)} halaman (bisa beberapa detik per halaman)...")
         pdf = pdfium.PdfDocument(str(path))
@@ -392,9 +397,74 @@ def _numbers(s: str) -> set[str]:
     return set(re.findall(r"\d{3,}", s)) | {f"{int(h)}:{m}" for h, m in times}
 
 
-def unsupported_numbers(answer: str, context: str, allowed: str = "") -> set[str]:
-    """Angka (nominal rupiah, jam) di jawaban yang tidak ada di konteks maupun di info waktu."""
-    return _numbers(answer) - _numbers(context) - _numbers(allowed)
+_MONTHS = ("jan(?:uari)?", "(?:feb|peb)(?:ruari)?", "mar(?:et)?", "apr(?:il)?", "mei", "juni?", "juli?",
+           "(?:agu(?:stus)?|agt|ags)", "sep(?:t|tember)?", "okt(?:ober)?", "no[vp](?:ember)?", "des(?:ember)?")
+_MONTH = "|".join(_MONTHS)
+# "14 Juli", "14 - 18 Juli", "14 dan 18 Juli": semua angka sebelum nama bulan adalah tanggal
+_DATE_RE = re.compile(rf"\b((?:\d{{1,2}}\s*(?:-|–|—|,|&|/|dan|s\.?d\.?|s/d|sampai|hingga)\s*)*\d{{1,2}})\s*({_MONTH})\b", re.I)
+_NUM_DATE_RE = re.compile(r"\b(?:\d{4}-(\d\d)-(\d\d)|(\d{1,2})[/.-](\d{1,2})[/.-]\d{4})\b")  # 2026-07-14, 14.07.2026
+_RANGE_RE = re.compile(rf"\b(\d{{1,2}})\s*({_MONTH})?(?:\s+\d{{4}})?\s*(?:-|–|—|s\.?d\.?|s/d|sampai(?:\s+dengan)?|hingga)\s*"
+                       rf"(?:tanggal\s+)?(\d{{1,2}})\s*({_MONTH})\b", re.I)
+_WEEK_Q = re.compile(r"\b(?:minggu|pekan|senin|selasa|rabu|kamis|jum'?at|sabtu)\b", re.I)
+
+
+def _month_no(name: str) -> int:
+    return next(i for i, pat in enumerate(_MONTHS, 1) if re.fullmatch(pat, name, re.I))
+
+
+def _dates(s: str) -> set[tuple[int, int]]:
+    """{(hari, bulan)} yang tertulis di teks."""
+    found = {(int(d), _month_no(m[2])) for m in _DATE_RE.finditer(s) for d in re.findall(r"\d+", m[1])}
+    found |= {(int(m[2] or m[3]), int(m[1] or m[4])) for m in _NUM_DATE_RE.finditer(s)}
+    return found
+
+
+def _range_dates(s: str) -> set[tuple[int, int]]:
+    """Semua hari di dalam rentang: "14 - 18 Juli", "30 Juli s.d. 2 Agustus", "22 Desember - 3 Januari"."""
+    out: set[tuple[int, int]] = set()
+    for first, month1, last, month2 in _RANGE_RE.findall(s):
+        try:
+            end = date(2000, _month_no(month2), int(last))
+            start = date(2000, _month_no(month1 or month2), int(first))
+            if start > end:  # melewati pergantian tahun
+                start = start.replace(year=1999)
+        except ValueError:
+            continue
+        if (end - start).days <= 100:
+            out |= {(d.day, d.month) for d in (start + timedelta(days=i) for i in range((end - start).days + 1))}
+    return out
+
+
+def _near_dates(question: str, time_ctx: str) -> set[tuple[int, int]]:
+    """Minggu ini dan depan, bila pertanyaannya soal minggu/hari: bot menghitung tanggalnya dari kalender."""
+    first, year = _DATE_RE.search(time_ctx), re.search(r"\b20\d\d\b", time_ctx)
+    if not (first and year and _WEEK_Q.search(question)):
+        return set()
+    today = date(int(year[0]), _month_no(first[2]), int(re.findall(r"\d+", first[1])[-1]))
+    monday = today - timedelta(days=today.weekday())
+    return {(d.day, d.month) for d in (monday + timedelta(days=i) for i in range(14))}
+
+
+def _unsupported_dates(answer: str, context: str, allowed: str, asked: str = "") -> set[str]:
+    have = _dates(context) | _range_dates(context)
+    known = have | _dates(allowed) | _dates(asked) | _near_dates(asked, allowed)  # tanggal yang disebut penanya boleh diulang
+    out = set()
+    for day, month in _dates(answer) - known:
+        # kalender berbentuk tabel: bulan di judul, tanggalnya angka saja. Hanya dipercaya bila
+        # dokumen tidak menulis tanggal lain untuk bulan itu.
+        under_heading = (re.search(rf"\b(?:{_MONTHS[month - 1]})\b", context, re.I)
+                         and (re.search(rf"(?m)(?:^|\|)[ \t]*0?{day}[ \t]*(?:\||$)", context)  # sel tabel
+                              or (all(m != month for _, m in have)
+                                  and re.search(rf"(?<![\d.,:])0?{day}(?![\d.,:])", context))))
+        if not under_heading:
+            out.add(f"{day}/{month}")
+    return out
+
+
+def unsupported_numbers(answer: str, context: str, allowed: str = "", asked: str = "") -> set[str]:
+    """Angka (nominal rupiah, jam) dan tanggal di jawaban yang tidak ada di konteks maupun di info waktu."""
+    return (_numbers(answer) - _numbers(context) - _numbers(allowed)
+            | _unsupported_dates(answer, context, allowed, asked))
 
 
 def build_wa_url(number: str, question: str) -> str:
@@ -407,6 +477,10 @@ def build_wa_url(number: str, question: str) -> str:
     return f"https://wa.me/{digits}?text={quote(text)}"
 
 
+# gpt-oss sering merujuk dengan 【1】, 【1†L1-L3】, atau [[1]]; seragamkan jadi [1] agar dikenali sebagai rujukan
+_CITE_RE = re.compile(r"(?:【|\[\[)\s*(\d{1,2}(?:\s*,\s*\d{1,2})*)(?:†[^】\]]*)?\s*(?:】|\]\])")
+
+
 def postprocess_answer(question: str, raw: str, context_text: str, time_ctx: str,
                        wa_number: str = "", strict: bool = True, critical: bool | None = None) -> dict:
     """Bersihkan penanda, lalu putuskan apakah jawaban perlu dialihkan ke admin.
@@ -416,7 +490,8 @@ def postprocess_answer(question: str, raw: str, context_text: str, time_ctx: str
     if critical is None:
         critical = is_critical(question)
     marked = bool(_MARK_RE.search(raw))
-    answer = _MARK_RE.sub("", raw).strip()
+    answer = _CITE_RE.sub(lambda m: "".join(f"[{n.strip()}]" for n in m[1].split(",")),
+                          _MARK_RE.sub("", raw)).strip()
     reason = None
 
     if marked:
@@ -428,7 +503,7 @@ def postprocess_answer(question: str, raw: str, context_text: str, time_ctx: str
     elif strict and critical:
         if not re.search(r"\[\d{1,2}\]", answer):
             reason = "topik_penting_tanpa_rujukan"
-        elif unsupported_numbers(answer, context_text, time_ctx):
+        elif unsupported_numbers(answer, context_text, time_ctx, question):
             reason = "angka_tidak_ada_di_konteks"
         if reason:
             answer = SAFE_UNKNOWN

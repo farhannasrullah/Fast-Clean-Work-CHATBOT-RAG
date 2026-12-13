@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from rag_quality import SAFE_UNKNOWN, is_critical, postprocess_answer, unsupported_numbers
 from security import save_document
 
@@ -163,3 +165,123 @@ def test_timeout_moves_to_next_model_without_retry():
     timeout = APITimeoutError(request=None)
     assert not is_retryable(timeout) and _should_try_next(timeout)
     assert is_retryable(APIConnectionError(request=None))
+
+
+@pytest.mark.parametrize("answer, context", [
+    ("Masuk tanggal 31 Juli [1].", "Hari pertama masuk 14 Juli."),
+    ("Masuk tanggal 31 Juli [1].", "Informasi masuk sekolah."),
+    ("Libur 2 Mei [1].", "Libur tanggal 1 Mei.")])
+def test_invented_date_is_not_supported(answer, context):
+    assert unsupported_numbers(answer, context)
+
+
+@pytest.mark.parametrize("answer, context", [
+    ("Masuk 14 Juli [1].", "Hari pertama masuk 14 Juli."),
+    ("Libur 14 Juli dan 18 Juli [1].", "Libur 14 - 18 Juli."),
+    ("Masuk 14 Juli [1].", "Masuk: 14/07/2026"),
+    ("Masuk 14 Juli [1].", "Mulai 14 Jul."),
+    ("Masuk 14 Juli [1].", "## Kalender Juli\n| Tanggal | Kegiatan |\n| 14 | Masuk |"),
+    ("Besok 24 November libur [1].", "Info libur.")])
+def test_date_from_the_document_is_supported(answer, context):
+    assert not unsupported_numbers(answer, context, "Besok Selasa, 24 November 2026")
+
+
+def test_quota_blocks_when_full_and_recovers():
+    from llm_router import Limits, QuotaTracker
+
+    q = QuotaTracker({"m": Limits(rpm=2, rpd=100, tpm=1000, tpd=10000)}, safety=1.0)
+    slot = q.reserve("m", 100)
+    assert q.reserve("m", 100) and q.reserve("m", 100) is None          # batas request per menit
+    q.settle(slot, 900)
+    assert q.snapshot()[0]["tok_min"] == 1000
+    other = QuotaTracker({"m": Limits(30, 100, 1000, 10000)}, safety=1.0)
+    other.cooldown("m", 60)
+    assert other.reserve("m", 1) is None                                 # jeda setelah 429
+
+
+def test_ocr_reports_pages_over_the_limit(monkeypatch, tmp_path):
+    import rag_quality
+
+    page = SimpleNamespace(render=lambda scale: SimpleNamespace(to_pil=lambda: None))
+
+    class Pdf:
+        def __init__(self, path): pass
+        def __getitem__(self, i): return page
+        def close(self): pass
+
+    tess = SimpleNamespace(get_languages=lambda config: ["ind", "eng"], image_to_string=lambda img, **kw: "teks")
+    monkeypatch.setattr(rag_quality, "_ocr_libs", lambda: (SimpleNamespace(PdfDocument=Pdf), tess))
+    (tmp_path / "scan.pdf").write_bytes(b"%PDF")
+    skipped: list[int] = []
+    got = rag_quality.ocr_pages(tmp_path / "scan.pdf", [1, 2, 3], tmp_path / "c", max_pages=2, skipped=skipped)
+    assert sorted(got) == [1, 2] and skipped == [3]
+
+
+def test_partial_documents_survive_a_cached_index(monkeypatch, tmp_path):
+    import numpy as np
+    import app as app_mod
+
+    cfg = app_mod.Config()
+    cfg.docs_dir, cfg.index_dir, cfg.rerank_model = tmp_path / "docs", tmp_path / "idx", "off"
+    cfg.docs_dir.mkdir()
+    (cfg.docs_dir / "scan.pdf").write_bytes(b"%PDF")
+
+    def fake_read(path, rel, cfg):
+        app_mod.OCR_PARTIAL[rel] = 5
+        return [(1, "Jadwal kegiatan sekolah setiap hari Senin sampai Jumat.")]
+
+    monkeypatch.setattr(app_mod, "read_file", fake_read)
+    embedder = SimpleNamespace(embed_passages=lambda texts: np.ones((len(texts), 4), dtype=np.float32))
+    app_mod.VectorStore(cfg, embedder).load_or_build()
+    app_mod.OCR_PARTIAL.clear()
+    again = app_mod.VectorStore(cfg, embedder)
+    again.load_or_build()                                                # dari cache, tanpa membaca ulang
+    assert again.partial == {"scan.pdf": 5}
+
+
+# jawaban yang benar tidak boleh ikut dialihkan hanya karena cara menulis tanggalnya berbeda
+CALENDAR = ("Libur semester 14 - 18 Juli. MPLS 30 Juli s.d. 2 Agustus. Libur 22 Desember - 3 Januari. "
+            "Upacara 17 Agt. Rapat 3 Nopember. Parenting 5 Pebruari. Pembagian rapor 19.12.2026. "
+            "Juli: acara khusus 25 Juli.\n| 27 | Lomba |\nJadwal: Rabu olahraga, Kamis bercerita.")
+SUNDAY = "Hari ini Minggu, 13 Desember 2026 (pukul 09.00 WIB). Besok Senin, 14 Desember 2026."
+
+
+@pytest.mark.parametrize("question, answer", [
+    ("kapan libur?", "Ya, 15 Juli masih libur semester [1]."),
+    ("kapan MPLS?", "1 Agustus masih MPLS [1]."),
+    ("kapan libur?", "Tanggal 28 Desember libur [1]."),
+    ("kapan upacara?", "Upacara 17 Agustus [1]."),
+    ("kapan rapat?", "Rapat 3 November [1]."),
+    ("kapan parenting?", "Parenting 5 Februari [1]."),
+    ("kapan rapor?", "Rapor dibagikan 19 Desember [1]."),
+    ("kapan lomba?", "Lomba 27 Juli [1]."),
+    ("apakah 22 Juli libur?", "Kalender tidak menyebut 22 Juli [1]."),
+    ("jadwal kegiatan minggu depan", "Rabu, 16 Desember olahraga; Kamis, 17 Desember bercerita [1]."),
+    ("hari kamis ada apa?", "Kamis, 17 Desember bercerita [1].")])
+def test_right_answer_with_a_date_is_not_escalated(question, answer):
+    out = postprocess_answer(question, answer, CALENDAR, SUNDAY, critical=True)
+    assert not out["escalate"], out["reason"]
+
+
+@pytest.mark.parametrize("question, answer", [
+    ("kapan libur?", "Libur mulai 20 Juni [1]."),
+    ("kapan MPLS?", "MPLS 5 Agustus [1]."),
+    ("kapan rapor?", "Rapor dibagikan 16 Desember [1].")])   # tanpa kata minggu/hari: kalender dekat tidak berlaku
+def test_invented_date_still_escalates(question, answer):
+    assert postprocess_answer(question, answer, CALENDAR, SUNDAY, critical=True)["escalate"]
+
+
+# gpt-oss kadang menulis rujukan dengan gaya lain; jawaban yang benar tidak boleh dibuang karenanya
+@pytest.mark.parametrize("raw, cleaned", [
+    ("SPP Rp 1.250.000\u30101\u3011.", "SPP Rp 1.250.000[1]."),
+    ("SPP Rp 1.250.000 \u30101\u2020L1-L3\u3011.", "SPP Rp 1.250.000 [1]."),
+    ("SPP Rp 1.250.000 [[1]].", "SPP Rp 1.250.000 [1]."),
+    ("SPP Rp 1.250.000 \u30101, 2\u3011.", "SPP Rp 1.250.000 [1][2].")])
+def test_other_citation_styles_count_as_citations(raw, cleaned):
+    out = postprocess_answer("berapa spp?", raw, CTX, TIME)
+    assert not out["escalate"] and out["answer"] == cleaned
+
+
+def test_unknown_marker_still_escalates_next_to_other_citation_styles():
+    out = postprocess_answer("berapa spp?", "Belum ada.\u30101\u3011\n[[TIDAK_TAHU]]", CTX, TIME)
+    assert out["escalate"] and out["reason"] == "tidak_ada_di_dokumen"

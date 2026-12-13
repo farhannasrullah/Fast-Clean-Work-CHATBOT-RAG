@@ -32,7 +32,7 @@ Presensi tidak membaca file `.env` sendiri; isi variabelnya di shell atau di pan
 | Endpoint | Auth | Balasan |
 |---|---|---|
 | `GET /api/health` | – | `{status, index, firestore, chunks}`; 503 bila rusak |
-| `GET /api/docs?limit=200&days=7` | `x-admin-token` | `{files[], file_info[{name,size,modified}], chunks, state, unreadable[], chat_logs[], stats}`; `chat_logs` dan `stats` di-cache 10 menit. Untuk cek kesehatan pakai `/api/health` |
+| `GET /api/docs?limit=200&days=7` | `x-admin-token` | `{files[], file_info[{name,size,modified}], chunks, state, unreadable[], partial{nama: halaman}, chat_logs[], stats}`; `modified` dalam WIB; `chat_logs` dan `stats` di-cache 10 menit. `stats.top_escalated` dan `stats.feedback.recent_down` memuat maks 50 entri; `recent_down` kini berisi `a` (jawaban yang dinilai). Untuk cek kesehatan pakai `/api/health` |
 | `GET /api/docs/{nama}` | `x-admin-token` | file asli |
 | `POST /api/upload` (multipart `files`) | `x-admin-token` | 202 `{saved[], replaced[], skipped[], indexing:true}` |
 | `POST /api/upload?sync=1` | `x-admin-token` | menunggu index maks 40 dtk: 200 `indexing:false` (selesai; `unreadable[]` = file tersimpan tetapi isinya tidak terbaca), 202 `indexing:true` (belum selesai), 500 (index gagal) |
@@ -42,6 +42,7 @@ Presensi tidak membaca file `.env` sendiri; isi variabelnya di shell atau di pan
 | `DELETE /api/archive/{nama}` | `x-admin-token` | `{deleted}`; permanen |
 | `POST /api/chat` | lihat bagian 4 | `{answer, sources[], escalate, wa_url, rid, ...}` |
 | `POST /api/chat/stream` | sama | SSE: `meta`, `delta`, `final`, `error` |
+| `DELETE /api/chat/history` | sesi/Bearer SSO | `{deleted}`; 503 bila Firestore gagal (riwayat belum terhapus) |
 | `GET /api/me` | sesi/Bearer SSO | `{sso, user: {name, role} \| null}` (panel akun); `null` = tamu/mode lokal; 401 + `login_url` bila login wajib dan belum masuk |
 | `POST /logout` | – | hapus sesi chatbot saja; ditolak dari situs lain |
 

@@ -1,5 +1,5 @@
 """
-app.py: chatbot RAG "Kak Bina" (satu file): RAG + Groq + FastAPI + UI chat.
+app.py: chatbot RAG "Kak Bina" : RAG + Groq + FastAPI. Halaman UI ada di web/, library JS di static/.
 
 Install:
   pip install -r requirements.txt
@@ -11,7 +11,7 @@ Install:
   TRUST_PROXY=0
   CORS_ORIGINS=          # opsional: origin lain yang boleh memanggil API dari browser, pisahkan koma
 
-File pendamping: security.py, rag_quality.py, ops.py, llm_router.py
+File pendamping: security.py, rag_quality.py, ops.py, llm_router.py, attendance.py, firestore_store.py
 
 Format dokumen: .pdf .docx .xlsx .pptx .csv .txt .md dan foto (.jpg .jpeg .png .webp, via OCR)
 
@@ -58,8 +58,8 @@ import firestore_store as fs
 import security
 from security import (AUTH_VERIFY_URL, IMAGE_EXT, SESSION_COOKIE, STATE_COOKIE, SUPPORTED_EXT, RateLimiter, chat_user,
                       current_user, is_anonymous, login_url, request_token, require_admin, save_document, verify_token)
-from ops import (LOG_QUESTIONS, FeedbackStore, IndexStatus, clip_q, compute_stats, friendly_error,
-                 iter_log, log_event, setup_logging)
+from ops import (FAQ_NAME, LOG_QUESTIONS, FeedbackStore, IndexStatus, _logged_question, _norm_question, clip_q,
+                 compute_stats, faq_lookup, faq_upsert, friendly_error, iter_log, log_event, setup_logging)
 from rag_quality import (_MARK_RE, BM25, CHUNKER_VERSION, hybrid_rank, is_critical, load_reranker, ocr_pages,
                          postprocess_answer, structured_chunks)
 from llm_router import (LLMRouter, PromptGuard, QuotaTracker, chain_of, load_limits, parse_models,
@@ -175,7 +175,7 @@ Setiap pertanyaan disertai KONTEKS (potongan dokumen sekolah; bisa tidak relevan
 A. SEKOLAH (jadwal, kegiatan, guru, biaya, pendaftaran, fasilitas, jumlah siswa, alamat, kebijakan, dll.):
    - Jawab HANYA dari KONTEKS dan sebutkan sumbernya dengan penanda [1], [2] sesuai nomor konteks yang dipakai.
    - Jika KONTEKS tidak memuat jawabannya, katakan terus terang bahwa informasinya belum ada di dokumen sekolah dan sarankan menghubungi admin. Jangan menebak atau mengarang data sekolah. Pada kasus ini tulis [[TIDAK_TAHU]] persis di baris terakhir jawaban (dibuang otomatis oleh sistem).
-   - Biaya, tanggal, jam: tulis angkanya PERSIS seperti di KONTEKS. Jangan membulatkan, menghitung ulang, atau menggabungkan angka dari sumber berbeda.
+   - Biaya, tanggal, jam: tulis angkanya PERSIS seperti di KONTEKS. Jangan membulatkan, menghitung ulang, atau menggabungkan angka dari sumber berbeda. DILARANG menulis total atau hasil penjumlahan, walau pengguna memintanya: cukup daftar rinciannya, lalu katakan totalnya bisa dipastikan ke admin.
    - Jangan menyimpulkan libur / belajar di rumah / kegiatan berubah kecuali dokumen menyebutnya jelas untuk hari atau tanggal yang PERSIS ditanyakan.
    - Jika pertanyaan menyebut hari/tanggal tertentu ("hari ini", "besok"), ambil hanya baris untuk hari itu, tetapi sebutkan SEMUA kegiatan pada hari itu (jam, nama kegiatan, catatan).
    - Jika menanyakan "kapan" atau "hari apa" suatu kegiatan tanpa hari tertentu, telusuri SEMUA potongan konteks dan sebutkan SEMUA hari yang memuat kegiatan itu.
@@ -378,6 +378,9 @@ def read_image(path: Path, cfg: Config) -> str:
     return text
 
 
+OCR_PARTIAL: dict[str, int] = {}  # nama file -> jumlah halaman scan yang tidak dibaca (diisi saat indexing)
+
+
 def read_pdf(path: Path, rel: str, cfg: Config) -> list[tuple[int, str]]:
     """Teks per halaman; halaman scan diganti hasil OCR."""
     pages: list[tuple[int, str]] = []
@@ -390,8 +393,13 @@ def read_pdf(path: Path, rel: str, cfg: Config) -> list[tuple[int, str]]:
             pages.append((i, text))
 
     if scanned and cfg.ocr_enabled:
+        skipped: list[int] = []
         got = ocr_pages(path, scanned, cfg.index_dir / "ocr_cache",
-                        cfg.ocr_lang, cfg.ocr_dpi, cfg.ocr_max_pages)
+                        cfg.ocr_lang, cfg.ocr_dpi, cfg.ocr_max_pages, skipped)
+        if skipped:
+            OCR_PARTIAL[rel] = len(skipped)
+            print(f"[!] {rel}: {len(skipped)} halaman scan tidak dibaca (batas OCR_MAX_PAGES={cfg.ocr_max_pages}).",
+                  file=sys.stderr)
         if got:
             pages = [p for p in pages if p[0] not in got]
             pages.extend(sorted(got.items()))
@@ -540,6 +548,7 @@ class VectorStore:
         self.cfg = cfg
         self.embedder = embedder
         self._state = empty_state()  # (chunks, matrix, bm25), ditukar sekaligus
+        self.partial: dict[str, int] = {}  # dokumen yang halamannya tidak terbaca semua
         self._build_lock = threading.Lock()
         self.reranker = load_reranker(cfg.rerank_model)
 
@@ -560,7 +569,7 @@ class VectorStore:
         h = hashlib.sha256()
         h.update(cfg.embed_model.encode())
         h.update(f"{cfg.chunk_size}-{cfg.chunk_overlap}-{CHUNKER_VERSION}-ocr{int(cfg.ocr_enabled)}"
-                 f"-{cfg.ocr_lang}-{cfg.ocr_dpi}-hdr{int(cfg.context_header)}".encode())
+                 f"-{cfg.ocr_lang}-{cfg.ocr_dpi}-{cfg.ocr_max_pages}-hdr{int(cfg.context_header)}".encode())
         for p in doc_files(cfg):
             st = p.stat()
             h.update(f"{p}-{st.st_size}-{int(st.st_mtime)}".encode())
@@ -612,6 +621,7 @@ class VectorStore:
             matrix = np.load(vec_p)
             if len(chunks) == len(matrix) and (not len(matrix) or matrix.shape[1] > 1):
                 self._set_state(chunks, matrix)
+                self.partial = meta.get("partial", {})
                 print(f"[*] Index dimuat dari cache ({len(chunks)} chunk)")
                 return True
             print("[!] Cache index tidak konsisten (jumlah chunk != vektor), dibangun ulang.", file=sys.stderr)
@@ -628,7 +638,7 @@ class VectorStore:
         with open(tmp_v, "wb") as f:
             np.save(f, matrix)
         tmp_m.write_text(json.dumps({"fingerprint": fingerprint, "embed_model": self.cfg.embed_model,
-                                     "chunker": CHUNKER_VERSION}), encoding="utf-8")
+                                     "chunker": CHUNKER_VERSION, "partial": self.partial}), encoding="utf-8")
         meta_p.unlink(missing_ok=True)
         os.replace(tmp_c, chunks_p)
         os.replace(tmp_v, vec_p)
@@ -641,7 +651,9 @@ class VectorStore:
                 return
 
             print("[*] Membangun index baru...")
+            OCR_PARTIAL.clear()
             chunks = build_chunks(self.cfg)
+            self.partial = dict(OCR_PARTIAL)
             if not chunks:
                 print(f"[!] Tidak ada dokumen di '{self.cfg.docs_dir}/'. "
                       f"Taruh file dokumen (.pdf/.docx/.xlsx/.pptx/.csv/.txt/.md/foto) di sana lalu jalankan ulang.")
@@ -1407,7 +1419,7 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "X-Frame-Options": "DENY",
     "Content-Security-Policy": (
-        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
         "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     ),
@@ -1454,6 +1466,12 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     history: list[HistoryItem] = Field(default_factory=list, max_length=200)  # dipotong di parse_history
     conversation_id: str | None = Field(default=None, max_length=64)
+
+
+class FaqRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=300)
+    answer: str = Field(min_length=1, max_length=1500)
+    asked: str = Field(default="", max_length=500)  # pertanyaan asli dari daftar, supaya tertanda sudah dijawab
 
 
 class FeedbackRequest(BaseModel):
@@ -1533,19 +1551,12 @@ def parse_chat(req: ChatRequest) -> tuple[str, str, list[dict]]:
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-_CDN = {"marked.min.js": "https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js",
-        "purify.min.js": "https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"}
-
-
-def _script_tags() -> str:
-    """Pakai salinan lokal di static/ bila ada, selain itu CDN."""
-    return "\n".join(f'<script defer src="/static/{n}"></script>' if (STATIC_DIR / n).is_file() else f'<script defer src="{u}"></script>'
-                     for n, u in _CDN.items())
+_STATIC = ("marked.min.js", "purify.min.js")  # salinan marked 12.0.2 dan DOMPurify 3.1.6
 
 
 @app.get("/static/{name}")
 def static_file(name: str):
-    if name not in _CDN or not (STATIC_DIR / name).is_file():  # hanya file dikenal (cegah path traversal)
+    if name not in _STATIC:  # hanya file dikenal (cegah path traversal)
         raise HTTPException(status_code=404)
     return FileResponse(STATIC_DIR / name, media_type="application/javascript",
                         headers={"Cache-Control": "public, max-age=86400"})
@@ -1601,8 +1612,7 @@ def _page_guard(request: Request, token: str, state: str, admin: bool = False):
 def home(request: Request, token: str = Query("", max_length=4096), state: str = Query("", max_length=128)):
     if (resp := _page_guard(request, token, state)) is not None:
         return resp
-    resp = HTMLResponse(HTML_PAGE.replace("__SCRIPTS__", _script_tags())
-                        .replace("__BOT__", BOT_NAME).replace("__SCHOOL__", SCHOOL_NAME))
+    resp = HTMLResponse(HTML_PAGE.replace("__BOT__", BOT_NAME).replace("__SCHOOL__", SCHOOL_NAME))
     if (not AUTH_VERIFY_URL or is_anonymous(request)) and not _VISITOR_RE.fullmatch(request.cookies.get(VISITOR_COOKIE, "")):
         resp.set_cookie(VISITOR_COOKIE, uuid.uuid4().hex, httponly=True, samesite="lax",
                         max_age=fs.RETENTION_DAYS * 86400, secure=request.url.scheme == "https")
@@ -1614,6 +1624,13 @@ def admin_page(request: Request, token: str = Query("", max_length=4096), state:
     if (resp := _page_guard(request, token, state, admin=True)) is not None:
         return resp
     return ADMIN_PAGE.replace("__BOT__", BOT_NAME).replace("__SCHOOL__", SCHOOL_NAME)
+
+
+@app.get("/admin/perbaiki", response_class=HTMLResponse, dependencies=[Depends(ip_burst)])
+def fix_page(request: Request, token: str = Query("", max_length=4096), state: str = Query("", max_length=128)):
+    if (resp := _page_guard(request, token, state, admin=True)) is not None:
+        return resp
+    return FIX_PAGE.replace("__BOT__", BOT_NAME).replace("__SCHOOL__", SCHOOL_NAME)
 
 
 @app.get("/api/me", dependencies=[Depends(ip_burst)])
@@ -1644,11 +1661,13 @@ def list_docs(limit: int = Query(200, ge=1, le=1000), days: int = Query(7, ge=1,
     paths = sorted(doc_files(bot.cfg))
     files = [str(p.relative_to(bot.cfg.docs_dir)) for p in paths]
     stats = [p.stat() for p in paths]
-    info = [{"name": f, "size": st.st_size, "modified": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="minutes")}
+    info = [{"name": f, "size": st.st_size, "modified": datetime.fromtimestamp(st.st_mtime, now_wib().tzinfo).replace(tzinfo=None)
+             .isoformat(timespec="minutes")}
             for f, st in zip(files, stats)]
     state = index_status.snapshot()["state"]
     return {"files": files, "file_info": info, "chunks": len(bot.store.chunks), "state": state,
             "unreadable": unreadable(files) if state == "idle" else [],
+            "partial": getattr(bot.store, "partial", {}),
             "chat_logs": cached_recent_chats(limit), "stats": cached_stats(days)}
 
 
@@ -1816,6 +1835,68 @@ def stats(days: int = Query(7, ge=1, le=90)):
     return s
 
 
+@app.get("/api/fix", dependencies=[Depends(docs_per_ip), Depends(require_admin)])
+def fix_list(days: int = Query(30, ge=1, le=90)):
+    """Daftar kerja halaman Perbaiki Jawaban; `fix` = jawaban admin yang sudah ada untuk pertanyaan itu."""
+    s = cached_stats(days)
+    path = bot.cfg.docs_dir / FAQ_NAME
+    known = faq_lookup(path.read_text(encoding="utf-8-sig", errors="replace")) if path.is_file() else {}
+
+    def fix(q):
+        e = known.get(_norm_question(q)) if q else None
+        return {"question": e["question"], "answer": e["answer"]} if e else None
+    return {"unanswered": [{**x, "fix": fix(x["q"])} for x in s["top_escalated"]],
+            "downvoted": [{**x, "q": _logged_question(x), "fix": fix(_logged_question(x))}
+                          for x in s["feedback"]["recent_down"]],
+            "questions_logged": s["questions_logged"]}
+
+
+def _faq_bytes() -> bytes | None:
+    """Isi FAQ saat ini, None = belum ada. 503 bila ada di Firestore tetapi tidak terbaca: jangan ditimpa."""
+    path = bot.cfg.docs_dir / FAQ_NAME
+    if path.is_file():
+        return path.read_bytes()
+    if not fs.enabled():
+        return None
+    docs = fs.kb_list()
+    if docs is not None and all(d["file_name"] != FAQ_NAME for d in docs):
+        return None
+    data = fs.kb_read(FAQ_NAME) if docs is not None else None
+    if data is None:
+        raise HTTPException(status_code=503, detail="Dokumen FAQ di Firestore tidak bisa dibaca. Coba lagi sebentar.")
+    return data
+
+
+@app.post("/api/faq", dependencies=[Depends(admin_per_ip), Depends(require_admin)])
+def save_faq(req: FaqRequest, request: Request):
+    """Tulis jawaban admin ke dokumen FAQ lalu index ulang. Digabung di server supaya tidak saling menimpa."""
+    if not req.question.strip(" #\r\n\t") or not req.answer.strip(" #\r\n\t"):
+        raise HTTPException(status_code=400, detail="Pertanyaan dan jawaban wajib diisi.")
+    if not _upload_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Unggahan/indexing lain sedang berjalan. Coba lagi beberapa saat lagi.")
+    started = False
+    try:
+        text = faq_upsert((_faq_bytes() or b"").decode("utf-8-sig", errors="replace"),
+                          req.question, req.answer, req.asked, fmt_date(now_wib()))
+        saved, replaced = save_document(text.encode("utf-8"), FAQ_NAME, bot.cfg.docs_dir, bot.cfg.archive_dir)
+        index_status.start()
+        user = getattr(request.state, "user", None)
+        worker = threading.Thread(target=_reindex_bg, args=([saved], [saved] if replaced else [],
+                                                            user["profile_id"] if user else "backend"),
+                                  daemon=True, name="reindex")
+        worker.start()
+        started = True
+    finally:
+        if not started:
+            _upload_lock.release()
+    worker.join(UPLOAD_SYNC_WAIT)
+    indexing = worker.is_alive()
+    if not indexing and index_status.snapshot()["state"] == "error":
+        raise HTTPException(status_code=500, detail="Jawaban belum tersimpan penuh. Lihat Status index di dasbor, lalu simpan lagi.")
+    log_event("faq_saved", chars=len(req.answer))
+    return JSONResponse({"saved": saved, "indexing": indexing}, status_code=202 if indexing else 200)
+
+
 @app.get("/api/search", dependencies=[Depends(admin_per_ip), Depends(require_admin)])
 def debug_search(q: str = Query(..., max_length=500), k: int = Query(8, ge=1, le=20)):
     """Debug: chunk yang diambil retriever, tanpa LLM."""
@@ -1859,7 +1940,10 @@ def delete_chat_history(request: Request, conversation_id: str | None = Query(No
                         _=Depends(chat_user)):
     """Hapus manual: satu percakapan (conversation_id) atau seluruh riwayat milik pengguna."""
     user = chat_identity(request)
-    return {"deleted": fs.delete_history(user["profile_id"], conversation_id) if user else 0}
+    n = fs.delete_history(user["profile_id"], conversation_id) if user else 0
+    if n is None:
+        raise HTTPException(status_code=503, detail="Riwayat gagal dihapus. Coba lagi sebentar.")
+    return {"deleted": n}
 
 
 def _attendance_reply(request: Request, message: str, history: list[HistoryItem]) -> dict | None:
@@ -1918,1139 +2002,15 @@ def chat_stream(req: ChatRequest, request: Request):
 # ============================================================
 # UI CHAT
 # ============================================================
-HTML_PAGE = r"""<!doctype html>
-<html lang="id">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-<meta name="theme-color" content="#faf9f7" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#1f1e1c" media="(prefers-color-scheme: dark)">
-<title>__BOT__ · __SCHOOL__</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Lora:wght@500&display=swap" rel="stylesheet">
-__SCRIPTS__
-<style>
-:root, [data-theme="light"] {
-  --font: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-  --serif: 'Lora', Georgia, 'Times New Roman', serif;
-  --bg: #faf9f7; --side: #f3f1ec; --panel: #ffffff; --hover: #eae6df; --user: #eeeae3; --code: #f1eee9;
-  --text: #1f1d1a; --t2: #5c574f; --t3: #928b81; --b: #e5e0d8; --b2: #d3ccc1;
-  --accent: #7c3aed; --accent-h: #6d28d9; --accent-soft: #efe8fd; --on-accent: #ffffff;
-  --shadow: 0 1px 2px rgba(31,29,26,.04), 0 6px 22px rgba(31,29,26,.07);
-  --red: #b42318; --red-bg: #fdf1ef; --green: #15803d;
-  --side-w: 276px;
-}
-[data-theme="dark"] {
-  --bg: #1f1e1c; --side: #191816; --panel: #2a2926; --hover: #302e2b; --user: #2f2d2a; --code: #2b2926;
-  --text: #ece9e3; --t2: #bdb7ae; --t3: #8b857c; --b: #36332f; --b2: #4a4640;
-  --accent: #a78bfa; --accent-h: #c4b5fd; --accent-soft: #2f2942; --on-accent: #1a1426;
-  --shadow: 0 1px 2px rgba(0,0,0,.3), 0 8px 28px rgba(0,0,0,.35);
-  --red: #f4a29a; --red-bg: #3a2321; --green: #86efac;
-}
-* { box-sizing: border-box; }
-html, body { height: 100%; margin: 0; }
-body { font-family: var(--font); background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; overflow: hidden; }
-button { font: inherit; color: inherit; }
-svg { flex-shrink: 0; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
-
-.shell { display: flex; height: 100vh; height: 100dvh; }
-
-/* sidebar */
-.side { width: var(--side-w); flex-shrink: 0; background: var(--side); border-right: 1px solid var(--b);
-        display: flex; flex-direction: column; transition: margin-left .22s ease, transform .25s ease; z-index: 40; }
-.shell.collapsed .side { margin-left: calc(-1 * var(--side-w)); }
-.side-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 10px 6px 14px;
-            padding-top: calc(12px + env(safe-area-inset-top)); }
-.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.logo { width: 30px; height: 30px; border-radius: 9px; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; flex-shrink: 0; }
-.brand b { display: block; font-size: 14px; font-weight: 700; letter-spacing: -.01em; }
-.brand small { display: block; font-size: 11px; color: var(--t3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 172px; }
-.ib { width: 36px; height: 36px; border-radius: 10px; border: none; background: transparent; color: var(--t2);
-      display: inline-grid; place-items: center; cursor: pointer; flex-shrink: 0; transition: background .15s, color .15s; }
-.ib:hover { background: var(--hover); color: var(--text); }
-.new { margin: 8px 10px 6px; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; border: none;
-       background: transparent; cursor: pointer; font-size: 14px; font-weight: 600; text-align: left; transition: background .15s; }
-.new:hover { background: var(--hover); }
-.new .plus { width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; }
-.convs { flex: 1; overflow-y: auto; padding: 4px 8px 10px; }
-.grp { font-size: 11.5px; color: var(--t3); font-weight: 600; padding: 14px 10px 4px; }
-.conv { display: flex; align-items: center; border-radius: 9px; transition: background .12s; }
-.conv:hover, .conv.on { background: var(--hover); }
-.conv a { flex: 1; min-width: 0; padding: 8px 4px 8px 10px; font-size: 13.5px; color: var(--t2); text-decoration: none;
-          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.conv.on a { color: var(--text); font-weight: 600; }
-.conv .del { width: 30px; height: 30px; opacity: 0; }
-.conv:hover .del, .conv.on .del, .conv .del:focus-visible { opacity: 1; }
-@media (hover: none) { .conv .del { opacity: .6; } }
-.empty-convs { font-size: 12.5px; color: var(--t3); padding: 14px 10px; line-height: 1.6; }
-.side-foot { border-top: 1px solid var(--b); padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); }
-.sbtn { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: none; background: transparent; border-radius: 9px;
-        cursor: pointer; font-size: 13px; color: var(--t2); text-decoration: none; text-align: left; transition: background .15s, color .15s; }
-.sbtn:hover { background: var(--hover); color: var(--text); }
-.status { font-size: 11px; color: var(--t3); padding: 6px 10px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.acct { border-bottom: 1px solid var(--b); margin-bottom: 6px; padding-bottom: 6px; }
-.acct .who { padding: 4px 10px; font-size: 13px; overflow-wrap: anywhere; }
-.acct .who small { display: block; font-size: 11px; color: var(--t3); }
-.acct [hidden] { display: none; }
-.scrim { display: none; }
-
-/* area utama */
-.main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
-.top { display: flex; align-items: center; gap: 4px; padding: 8px 10px; padding-top: calc(8px + env(safe-area-inset-top)); min-height: 54px; }
-.top .title { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; color: var(--t2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; padding: 0 6px; }
-#openSide, #newTop { visibility: hidden; }
-.shell.collapsed #openSide, .shell.collapsed #newTop { visibility: visible; }
-.scroller { flex: 1; overflow-y: auto; overscroll-behavior: contain; scroll-padding-bottom: 24px; }
-.col { width: 100%; max-width: 760px; margin: 0 auto; padding: 0 24px; }
-#msgs { padding-top: 6px; padding-bottom: 28px; display: flex; flex-direction: column; gap: 26px; }
-.spacer { display: none; }
-
-/* layar kosong: salam dan kotak tulis di tengah */
-.main.empty .spacer { display: block; flex: 1; }
-.main.empty .spacer.b { flex: 1.35; }
-.main.empty .scroller { flex: 0 0 auto; overflow: visible; }
-.main.empty .top .title { visibility: hidden; }
-.welcome { text-align: center; padding: 0 0 22px; }
-.welcome h1 { font-family: var(--serif); font-weight: 500; font-size: clamp(27px, 3.6vw, 38px); letter-spacing: -.015em; line-height: 1.2;
-              margin: 0 0 8px; display: flex; align-items: center; justify-content: center; gap: 14px; flex-wrap: wrap; }
-.welcome h1 .logo { width: 38px; height: 38px; border-radius: 11px; }
-.welcome p { color: var(--t2); font-size: 14.5px; margin: 0; line-height: 1.6; }
-.main:not(.empty) .welcome { display: none; }
-
-/* pesan */
-.m.user { display: flex; justify-content: flex-end; }
-.ubub { background: var(--user); border-radius: 20px; padding: 10px 17px; max-width: min(85%, 600px);
-        white-space: pre-wrap; word-break: break-word; font-size: 15px; line-height: 1.6; }
-.m.bot { display: flex; gap: 14px; align-items: flex-start; }
-.av { width: 28px; height: 28px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; flex-shrink: 0; margin-top: 1px; }
-.body { flex: 1; min-width: 0; }
-.md { font-size: 15.5px; line-height: 1.75; word-break: break-word; }
-.md > :first-child { margin-top: 0; }
-.md > :last-child { margin-bottom: 0; }
-.md p { margin: 0 0 12px; }
-.md ul, .md ol { margin: 4px 0 12px; padding-left: 22px; }
-.md li { margin: 4px 0; }
-.md li::marker { color: var(--t3); }
-.md h1, .md h2, .md h3, .md h4 { font-size: 16px; font-weight: 700; margin: 18px 0 8px; letter-spacing: -.01em; }
-.md strong { font-weight: 700; }
-.md a { color: var(--accent); text-underline-offset: 2px; }
-.md hr { border: none; border-top: 1px solid var(--b); margin: 16px 0; }
-.md blockquote { margin: 8px 0 12px; padding: 2px 0 2px 14px; border-left: 3px solid var(--b2); color: var(--t2); }
-.md code { font-size: 13.5px; background: var(--code); padding: 1px 6px; border-radius: 6px; }
-.md pre { background: var(--code); padding: 12px 14px; border-radius: 12px; overflow-x: auto; }
-.md pre code { background: none; padding: 0; }
-.tw { overflow-x: auto; margin: 10px 0 14px; border: 1px solid var(--b); border-radius: 12px; background: var(--panel); }
-.md table { border-collapse: collapse; width: 100%; font-size: 14px; line-height: 1.5; }
-.md th, .md td { padding: 9px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--b); }
-.md th { font-weight: 700; font-size: 13px; color: var(--t2); white-space: nowrap; background: var(--side); }
-.md tr:last-child td { border-bottom: none; }
-.cite { display: inline-grid; place-items: center; min-width: 17px; height: 17px; padding: 0 4px; margin: 0 1px; border-radius: 6px;
-        font-size: 10.5px; font-weight: 700; color: var(--accent); background: var(--accent-soft); vertical-align: 2px; cursor: help; line-height: 1; }
-.caret { display: inline-block; width: 8px; height: 8px; margin-left: 4px; border-radius: 50%; background: var(--accent); vertical-align: middle; animation: pulse 1s ease-in-out infinite; }
-@keyframes pulse { 50% { opacity: .25; transform: scale(.8); } }
-
-.state { display: flex; align-items: center; gap: 10px; color: var(--t3); font-size: 14.5px; min-height: 28px; }
-.state .txt { background: linear-gradient(90deg, var(--t3) 20%, var(--text) 50%, var(--t3) 80%); background-size: 220% 100%;
-              -webkit-background-clip: text; background-clip: text; color: transparent; animation: shim 1.8s linear infinite; }
-@keyframes shim { from { background-position: 110% 0; } to { background-position: -110% 0; } }
-.spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--b2); border-top-color: var(--accent); animation: rot .8s linear infinite; }
-@keyframes rot { to { transform: rotate(360deg); } }
-
-.extras { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin-top: 12px; }
-details.srcs { font-size: 13px; width: 100%; }
-details.srcs summary { cursor: pointer; color: var(--t2); list-style: none; display: inline-flex; align-items: center; gap: 7px;
-                       padding: 5px 12px 5px 10px; border: 1px solid var(--b); border-radius: 999px; font-size: 12.5px; font-weight: 600; transition: background .15s; }
-details.srcs summary:hover { background: var(--hover); }
-details.srcs summary::-webkit-details-marker { display: none; }
-details.srcs[open] summary { background: var(--hover); }
-.srclist { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 10px; }
-.src { border: 1px solid var(--b); border-radius: 12px; padding: 9px 12px; background: var(--panel); min-width: 0; }
-.src b { display: block; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.src span { color: var(--t3); font-size: 12px; margin-top: 3px; line-height: 1.5; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
-.wa { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; color: #fff; background: #16a34a;
-      border-radius: 999px; padding: 8px 15px; text-decoration: none; transition: background .15s; }
-.wa:hover { background: #15803d; }
-.note2 { font-size: 12.5px; color: var(--t3); font-style: italic; }
-.actions { display: flex; gap: 2px; margin-left: -8px; }
-.act { height: 32px; min-width: 32px; padding: 0 8px; border: none; background: transparent; border-radius: 9px; color: var(--t3);
-       cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; font-size: 12.5px; transition: background .15s, color .15s; }
-.act:hover { background: var(--hover); color: var(--text); }
-.act.on { color: var(--accent); }
-.errbox { border: 1px solid var(--red); background: var(--red-bg); color: var(--red); border-radius: 14px; padding: 10px 10px 10px 14px;
-          font-size: 14px; display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
-.errbox button { border: 1px solid currentColor; background: transparent; color: inherit; border-radius: 9px; padding: 6px 12px; cursor: pointer; font-size: 13px; font-weight: 600; display: inline-flex; gap: 6px; align-items: center; }
-
-/* kotak tulis */
-.dock { position: relative; padding: 0 0 calc(10px + env(safe-area-inset-bottom)); }
-.dock .col { display: flex; flex-direction: column; }
-.main:not(.empty) .dock::before { content: ""; position: absolute; left: 0; right: 0; top: -26px; height: 26px; pointer-events: none;
-                                   background: linear-gradient(to bottom, transparent, var(--bg)); }
-.composer { background: var(--panel); border: 1px solid var(--b); border-radius: 24px; box-shadow: var(--shadow);
-            padding: 14px 12px 10px 18px; transition: border-color .15s, box-shadow .15s; cursor: text; }
-.composer:focus-within { border-color: var(--b2); }
-.composer textarea { width: 100%; border: none; outline: none; resize: none; background: transparent; font: inherit; font-size: 15.5px;
-                     line-height: 1.55; color: var(--text); max-height: 30vh; padding: 0 4px 0 0; display: block; }
-.composer textarea::placeholder { color: var(--t3); }
-.cbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; }
-.cbar .hint { font-size: 12px; color: var(--t3); display: inline-flex; align-items: center; gap: 6px; }
-#send { width: 36px; height: 36px; border-radius: 12px; border: none; background: var(--accent); color: var(--on-accent);
-        display: grid; place-items: center; cursor: pointer; transition: background .15s, opacity .15s, transform .1s; }
-#send:hover:not(:disabled) { background: var(--accent-h); }
-#send:active:not(:disabled) { transform: scale(.94); }
-#send:disabled { opacity: .35; cursor: default; }
-#send.stop { background: var(--text); color: var(--bg); opacity: 1; }
-.chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 16px; }
-.main:not(.empty) .chips { display: none; }
-.chip { border: 1px solid var(--b); background: transparent; color: var(--t2); border-radius: 12px; padding: 8px 13px; font-size: 13px;
-        cursor: pointer; white-space: nowrap; transition: background .15s, color .15s, border-color .15s; }
-.chip:hover { background: var(--hover); color: var(--text); border-color: var(--b2); }
-.note { text-align: center; font-size: 11.5px; color: var(--t3); margin: 9px 0 0; }
-.main.empty .note { display: none; }
-
-.to-bottom { position: absolute; left: 50%; bottom: calc(150px + env(safe-area-inset-bottom)); transform: translateX(-50%) translateY(8px);
-             width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--b); background: var(--panel); color: var(--t2);
-             box-shadow: var(--shadow); display: grid; place-items: center; cursor: pointer; opacity: 0; pointer-events: none; transition: all .2s; z-index: 5; }
-.to-bottom.show { opacity: 1; pointer-events: auto; transform: translateX(-50%); }
-#toast { position: fixed; left: 50%; bottom: calc(110px + env(safe-area-inset-bottom)); transform: translateX(-50%) translateY(16px);
-         background: var(--text); color: var(--bg); padding: 9px 16px; border-radius: 12px; font-size: 13px; font-weight: 600;
-         opacity: 0; pointer-events: none; transition: all .22s; max-width: 90vw; z-index: 60; text-align: center; }
-#toast.show { opacity: 1; transform: translateX(-50%); }
-
-/* tablet dan mobile: sidebar jadi laci */
-@media (max-width: 1023px) {
-  .side { position: fixed; inset: 0 auto 0 0; transform: translateX(-102%); margin-left: 0 !important; width: min(var(--side-w), 86vw); }
-  .shell.open .side { transform: none; box-shadow: 0 0 48px rgba(0,0,0,.22); }
-  .scrim { display: block; position: fixed; inset: 0; background: rgba(15,12,8,.38); opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 30; }
-  .shell.open .scrim { opacity: 1; pointer-events: auto; }
-  #openSide, #newTop { visibility: visible; }
-}
-
-/* mobile */
-@media (max-width: 640px) {
-  .col { padding: 0 14px; }
-  .top { min-height: 50px; padding-left: 6px; padding-right: 6px; }
-  .top .title { text-align: left; font-size: 15px; color: var(--text); }
-  #msgs { gap: 22px; }
-  .av { display: none; }
-  .md { font-size: 15.5px; line-height: 1.7; }
-  .ubub { max-width: 88%; padding: 9px 15px; }
-  .main.empty .spacer { display: none; }
-  .main.empty .scroller { flex: 1; display: flex; flex-direction: column; justify-content: center; overflow-y: auto; }
-  .welcome { padding-bottom: 8px; }
-  .welcome h1 { flex-direction: column; gap: 12px; }
-  .chips { order: -1; flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; margin: 0 -14px 10px; padding: 0 14px;
-           scrollbar-width: none; -webkit-overflow-scrolling: touch; }
-  .chips::-webkit-scrollbar { display: none; }
-  .chip { background: var(--panel); }
-  .composer { border-radius: 24px; padding: 7px 7px 7px 16px; display: flex; align-items: flex-end; gap: 8px; }
-  .composer textarea { font-size: 16px; padding: 7px 0; }  /* 16px: cegah zoom iOS */
-  .cbar .hint { display: none; }
-  .cbar { margin-top: 0; }
-  .note { display: none; }
-  .srclist { grid-template-columns: 1fr; }
-  .to-bottom { bottom: calc(120px + env(safe-area-inset-bottom)); }
-}
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
-}
-</style>
-</head>
-<body>
-<div class="shell" id="shell">
-  <aside class="side" id="side" aria-label="Riwayat percakapan">
-    <div class="side-top">
-      <div class="brand">
-        <span class="logo"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 10v6"/><path d="M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg></span>
-        <div><b>__BOT__</b><small>__SCHOOL__</small></div>
-      </div>
-      <button class="ib" id="closeSide" title="Tutup panel" aria-label="Tutup panel"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg></button>
-    </div>
-    <button class="new" id="newChat"><span class="plus"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></span>Percakapan baru</button>
-    <nav class="convs" id="convList"></nav>
-    <div class="side-foot">
-      <div class="acct" id="acct" hidden>
-        <div class="who"><b id="acctName"></b><small id="acctRole"></small></div>
-        <form method="post" action="/logout" id="logoutForm" hidden><button class="sbtn" type="submit">Keluar</button></form>
-        <a class="sbtn" id="loginLink" href="/?masuk=1" hidden>Masuk dengan akun sekolah</a>
-      </div>
-      <button class="sbtn" id="upBtn" title="Unggah dokumen (.pdf, .docx, .xlsx, .pptx, .csv, .txt, .md, foto)"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 21h14"/></svg>Unggah dokumen</button>
-      <a class="sbtn" href="/admin" target="_blank" rel="noopener"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg>Dokumen &amp; dasbor admin</a>
-      <button class="sbtn" id="theme"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" fill="currentColor"/></svg><span id="themeLabel">Mode gelap</span></button>
-      <div class="status" id="status">memuat…</div>
-    </div>
-  </aside>
-  <div class="scrim" id="scrim"></div>
-
-  <main class="main empty" id="main">
-    <header class="top">
-      <button class="ib" id="openSide" title="Buka panel" aria-label="Buka panel"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg></button>
-      <div class="title" id="chatTitle">Percakapan baru</div>
-      <button class="ib" id="newTop" title="Percakapan baru" aria-label="Percakapan baru"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
-    </header>
-
-    <div class="spacer"></div>
-    <div class="scroller" id="scroller">
-      <div class="col" id="msgs">
-        <section class="welcome" id="welcome">
-          <h1><span class="logo"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 10v6"/><path d="M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg></span><span id="greet">Halo, Bapak/Ibu</span></h1>
-          <p>Aku <b>__BOT__</b>, asisten virtual __SCHOOL__.</p>
-        </section>
-      </div>
-    </div>
-    <button class="to-bottom" id="toBottom" aria-label="Gulir ke bawah"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg></button>
-
-    <div class="dock">
-      <div class="col">
-        <form class="composer" id="composer" autocomplete="off">
-          <textarea id="input" rows="1" maxlength="2000" placeholder="Apa yang ingin Bapak/Ibu tanyakan?" aria-label="Tulis pertanyaan"></textarea>
-          <div class="cbar">
-            <span class="hint"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>Menjawab dari dokumen sekolah</span>
-            <button type="submit" id="send" title="Kirim" aria-label="Kirim" disabled></button>
-          </div>
-        </form>
-        <div class="chips" id="chips"></div>
-        <p class="note">__BOT__ dapat membuat kesalahan. Mohon verifikasi info penting ke pihak sekolah.</p>
-      </div>
-    </div>
-    <div class="spacer b"></div>
-  </main>
-</div>
-
-<div id="toast" role="status" aria-live="polite"></div>
-<input type="file" id="file" hidden multiple accept=".txt,.md,.pdf,.docx,.xlsx,.pptx,.csv,.jpg,.jpeg,.png,.webp">
-
-<script>
-const $ = (s, r = document) => r.querySelector(s);
-const shell = $('#shell'), main = $('#main'), scroller = $('#scroller'), msgs = $('#msgs');
-const input = $('#input'), sendBtn = $('#send'), toastEl = $('#toast');
-const BOT = '__BOT__';
-const QUICK = ['Bagaimana cara mendaftar?', 'Berapa biaya sekolah?', 'Jadwal kegiatan minggu ini', 'Alamat sekolah di mana?', 'Kurikulum apa yang dipakai?', 'Apa saja fasilitasnya?'];
-const TOUCH = !!(window.matchMedia && matchMedia('(pointer: coarse)').matches);
-const isDrawer = () => matchMedia('(max-width: 1023px)').matches;
-
-const svg = (d, s = 17, sw = 1.8) => '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' + sw +
-  '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>';
-const ICON = {
-  send: svg('<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>', 17, 2.3),
-  stop: '<svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3" fill="currentColor"/></svg>',
-  copy: svg('<rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>'),
-  check: svg('<path d="M20 6 9 17l-5-5"/>'),
-  up: svg('<path d="M7 10v11H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"/><path d="M7 10l4-8a3 3 0 0 1 3 3v4h5.5a2 2 0 0 1 2 2.3l-1.3 8A2 2 0 0 1 18.2 21H7"/>'),
-  down: svg('<path d="M17 14V3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1z"/><path d="M17 14l-4 8a3 3 0 0 1-3-3v-4H4.5a2 2 0 0 1-2-2.3l1.3-8A2 2 0 0 1 5.8 3H17"/>'),
-  doc: svg('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>', 14),
-  trash: svg('<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>', 15),
-  retry: svg('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>', 15),
-  cap: svg('<path d="M22 10v6"/><path d="M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/>', 16, 1.9),
-  wa: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2zm5.3 14.1c-.2.6-1.3 1.2-1.8 1.2-.5.1-1 .1-3.2-.7a11 11 0 0 1-4.4-3.9c-.3-.5-1-1.5-1-2.8s.7-2 1-2.3c.2-.3.5-.3.7-.3h.5c.2 0 .4 0 .6.5l.8 2c.1.2.1.3 0 .5l-.4.6-.3.3c-.1.1-.3.3-.1.6.5.8 1 1.4 1.7 2 .8.7 1.5.9 1.8 1 .2.1.4.1.5-.1l.8-.9c.2-.2.3-.2.6-.1l1.9.9c.2.1.4.2.5.3 0 .2 0 .7-.2 1.2z"/></svg>',
-};
-sendBtn.innerHTML = ICON.send;
-
-// ---------- riwayat (disimpan di server: chat_logs, terhapus otomatis setelah 5 hari) ----------
-try { localStorage.removeItem('kb-convs-v1'); } catch (e) {}  // riwayat lama di perangkat dibuang
-function saveConvs() {
-  convs = convs.slice(0, 50);
-  convs.forEach((c) => { if (c.messages.length > 80) c.messages = c.messages.slice(-80); });
-}
-let convs = [], cur = null, busy = false, ctrl = null, curTw = null;
-function toLogin(r, d) {  // sesi SSO tidak valid: kembali ke web utama
-  const u = d && d.detail && d.detail.login_url;
-  if (r.status === 401 && u) { location.href = u; return true; }
-  return false;
-}
-const ROLES = { admin: 'Admin', teacher: 'Guru' };
-async function loadAccount() {
-  try {
-    const r = await fetch('/api/me', { cache: 'no-store' });
-    const d = await r.json();
-    if (toLogin(r, d) || !r.ok) return;
-    const u = d.user;
-    $('#acctName').textContent = u ? u.name || 'Akun sekolah' : 'Tamu';
-    $('#acctRole').textContent = u ? ROLES[u.role] || (u.role.startsWith('parent') ? 'Wali murid' : u.role)
-                                   : d.sso ? 'Belum masuk' : 'Mode lokal tanpa login';
-    $('#logoutForm').hidden = !u;
-    $('#loginLink').hidden = !!u || !d.sso;
-    $('#acct').hidden = false;
-  } catch (e) {}
-}
-async function loadHistory() {
-  try {
-    const r = await fetch('/api/chat/history', { cache: 'no-store' });
-    const rows = await r.json();
-    if (toLogin(r, rows) || !Array.isArray(rows)) return;
-    const by = new Map();
-    rows.forEach((x) => {
-      let c = by.get(x.conversation_id);
-      if (!c) { c = { id: x.conversation_id, title: (x.user_query || '').replace(/\s+/g, ' ').slice(0, 60), updated: 0, messages: [] }; by.set(c.id, c); }
-      c.messages.push({ role: 'user', content: x.user_query }, { role: 'assistant', content: x.ai_response, sources: [] });
-      c.updated = Math.max(c.updated, Date.parse(x.timestamp) || 0);
-    });
-    convs = [...by.values()].sort((a, b) => b.updated - a.updated);
-    renderList();
-  } catch (e) {}
-}
-
-// ---------- tema ----------
-function setTheme(t) {
-  document.documentElement.setAttribute('data-theme', t);
-  $('#themeLabel').textContent = t === 'dark' ? 'Mode terang' : 'Mode gelap';
-  try { localStorage.setItem('tk-theme', t); } catch (e) {}
-}
-(function () {
-  let t = 'light';
-  try { t = localStorage.getItem('tk-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); } catch (e) {}
-  setTheme(t);
-})();
-$('#theme').onclick = () => setTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
-
-// ---------- sidebar ----------
-(function () {
-  let c = false;
-  try { c = localStorage.getItem('kb-side') === '0'; } catch (e) {}
-  shell.classList.toggle('collapsed', c);
-})();
-function openSide() {
-  if (isDrawer()) shell.classList.add('open');
-  else { shell.classList.remove('collapsed'); try { localStorage.setItem('kb-side', '1'); } catch (e) {} }
-}
-function closeSide() {
-  if (isDrawer()) shell.classList.remove('open');
-  else { shell.classList.add('collapsed'); try { localStorage.setItem('kb-side', '0'); } catch (e) {} }
-}
-$('#openSide').onclick = openSide;
-$('#closeSide').onclick = closeSide;
-$('#scrim').onclick = () => shell.classList.remove('open');
-addEventListener('resize', () => { if (!isDrawer()) shell.classList.remove('open'); });
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') shell.classList.remove('open');
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'o' || e.key === 'O')) { e.preventDefault(); newChat(); }
-});
-
-// ---------- util ----------
-function toast(text, ms = 2600) {
-  toastEl.textContent = text; toastEl.classList.add('show');
-  clearTimeout(toast._t); toast._t = setTimeout(() => toastEl.classList.remove('show'), ms);
-}
-function nearBottom() { return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120; }
-function scrollBottom() { scroller.scrollTop = scroller.scrollHeight; }
-function autosize() {
-  input.style.height = 'auto';
-  input.style.height = Math.min(input.scrollHeight, innerHeight * 0.3) + 'px';
-  if (!busy) sendBtn.disabled = !input.value.trim();
-}
-function greet() {
-  const h = new Date().getHours();
-  const w = h < 11 ? 'pagi' : h < 15 ? 'siang' : h < 18 ? 'sore' : 'malam';
-  $('#greet').textContent = 'Selamat ' + w + ', Bapak/Ibu';
-}
-const el = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
-
-// pecah tabel Markdown yang tertulis dalam satu baris
-function fixFlatTables(text) {
-  return text.split('\n').map((line) => {
-    const m = line.match(/\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|/);
-    if (!m || line.replace(m[0], '').trim() === '') return line;
-    const n = (m[0].match(/-{3,}/g) || []).length;
-    const start = line.indexOf('|');
-    const prefix = line.slice(0, start).trim();
-    const tokens = line.slice(start).split('|').map((s) => s.trim());
-    const rows = []; let trailing = ''; let i = 1;
-    while (i + n < tokens.length) {
-      rows.push('| ' + tokens.slice(i, i + n).join(' | ') + ' |');
-      const after = tokens[i + n];
-      if (after !== '') { trailing = tokens.slice(i + n).filter(Boolean).join(' | '); break; }
-      i += n + 1;
-    }
-    if (rows.length < 2) return line;
-    return [prefix, rows.join('\n'), trailing].filter(Boolean).join('\n\n');
-  }).join('\n');
-}
-
-// Markdown ke HTML aman; null bila library gagal dimuat
-function renderMd(text, sources) {
-  if (!(window.marked && window.DOMPurify)) return null;
-  let html = marked.parse(fixFlatTables(text), { gfm: true, breaks: true });
-  html = html.replace(/<table>/g, '<div class="tw"><table>').replace(/<\/table>/g, '</table></div>');
-  html = html.replace(/\[(\d{1,2})\]/g, (m, n) => {
-    const s = sources && sources[n - 1];
-    if (!s) return m;
-    const tip = (s.source + (s.page ? ' · hal. ' + s.page : '')).replace(/"/g, '&quot;');
-    return '<sup class="cite" title="' + tip + '">' + n + '</sup>';
-  });
-  return DOMPurify.sanitize(html);
-}
-function setMd(node, text, sources) {
-  const html = renderMd(text, sources);
-  if (html !== null) node.innerHTML = html; else { node.textContent = text; node.style.whiteSpace = 'pre-wrap'; }
-}
-
-// ---------- efek mengetik ----------
-const MIN_CPS = 120, MAX_CPS = 1200;
-function caretTo(b) {
-  const ok = /^(P|UL|OL|LI|STRONG|EM|H1|H2|H3|H4|BLOCKQUOTE)$/;
-  let n = b;
-  while (n.lastElementChild && ok.test(n.lastElementChild.tagName)) n = n.lastElementChild;
-  n.appendChild(el('span', 'caret'));
-}
-function makeTypewriter(node, getSources) {
-  const reduce = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
-  let target = '', shown = 0, painted = -1, raf = 0, last = 0, carry = 0;
-  let ended = false, fast = reduce, stopped = false, resolve;
-  const done = new Promise((r) => { resolve = r; });
-  function paint(live) {
-    const stick = nearBottom();
-    setMd(node, target.slice(0, shown), getSources());
-    if (live && window.marked && window.DOMPurify) caretTo(node);
-    if (stick) scrollBottom();
-  }
-  function tick(ts) {
-    raf = 0;
-    if (stopped) return;
-    const dt = last ? Math.min(ts - last, 100) : 16;
-    last = ts;
-    const backlog = target.length - shown;
-    if (backlog > 0) {
-      if (fast) shown = target.length;
-      else {
-        const cps = Math.min(MAX_CPS, Math.max(MIN_CPS, backlog * 3));
-        carry += cps * dt / 1000;
-        const n = Math.floor(carry);
-        if (n > 0) {
-          carry -= n;
-          shown = Math.min(target.length, shown + n);
-          while (shown < target.length && !/\s/.test(target[shown - 1])) shown++;  // berhenti di akhir kata
-        }
-      }
-      if (shown !== painted) { painted = shown; paint(true); }
-    }
-    if (target.length - shown > 0) raf = requestAnimationFrame(tick);
-    else if (ended) { paint(false); resolve(); }
-    else last = 0;
-  }
-  function start() { if (!raf && !stopped) raf = requestAnimationFrame(tick); }
-  return {
-    done,
-    set(t) { target = t; if (shown > target.length) shown = target.length; start(); },
-    finish(t) {
-      let i = 0;
-      while (i < shown && i < t.length && target[i] === t[i]) i++;
-      if (i < shown) { shown = i; carry = 0; }
-      target = t; ended = true; start();
-    },
-    skip() { fast = true; start(); },
-    stop() { stopped = true; if (raf) cancelAnimationFrame(raf); raf = 0; resolve(); },
-  };
-}
-
-// ---------- tampilan pesan ----------
-function addUser(text) {
-  const row = el('div', 'm user'), b = el('div', 'ubub');
-  b.textContent = text; row.appendChild(b); msgs.appendChild(row);
-  return row;
-}
-function addBotShell() {
-  const row = el('div', 'm bot'), body = el('div', 'body'), md = el('div', 'md');
-  row.appendChild(el('div', 'av', ICON.cap));
-  body.appendChild(md); row.appendChild(body); msgs.appendChild(row);
-  return { row, body, md };
-}
-function setState(B, text) {
-  let s = $('.state', B.body);
-  if (!text) { if (s) s.remove(); return; }
-  if (!s) { s = el('div', 'state', '<span class="spin"></span><span class="txt"></span>'); B.body.prepend(s); }
-  $('.txt', s).textContent = text;
-}
-function cleanSnippet(t) {
-  return t.replace(/^\[[^\]\n]*\]\s*/, '')
-          .replace(/\|?\s*:?-{3,}:?\s*(?=\||$)/gm, '')
-          .replace(/^#+\s*/gm, '')
-          .replace(/\s*\|\s*/g, ' · ').replace(/(?:\s*·\s*){2,}/g, ' · ')
-          .replace(/^\s*·\s*|\s*·\s*$/gm, '').replace(/\s+/g, ' ').trim();
-}
-function buildSources(sources) {
-  const cited = (sources || []).map((s, i) => Object.assign({}, s, { n: i + 1 })).filter((s) => s.cited !== false);
-  if (!cited.length) return null;
-  const d = el('details', 'srcs');
-  const sm = el('summary', '', ICON.doc + '<span></span>');
-  $('span', sm).textContent = cited.length + ' sumber';
-  d.appendChild(sm);
-  const list = el('div', 'srclist');
-  cited.forEach((s) => {
-    const it = el('div', 'src'), b = el('b');
-    b.textContent = '[' + s.n + '] ' + s.source + (s.page ? ' · hal. ' + s.page : '');
-    it.appendChild(b);
-    if (s.snippet) { const sp = el('span'); sp.textContent = cleanSnippet(s.snippet); it.appendChild(sp); }
-    list.appendChild(it);
-  });
-  d.appendChild(list);
-  return d;
-}
-function mkAct(icon, label) {
-  const b = el('button', 'act', icon); b.type = 'button'; b.title = label; b.setAttribute('aria-label', label); return b;
-}
-function buildActions(m) {
-  const bar = el('div', 'actions');
-  const copy = mkAct(ICON.copy, 'Salin');
-  copy.onclick = async () => {
-    try { await navigator.clipboard.writeText(m.content); copy.innerHTML = ICON.check; setTimeout(() => { copy.innerHTML = ICON.copy; }, 1500); }
-    catch (e) { toast('Gagal menyalin.'); }
-  };
-  bar.appendChild(copy);
-  if (m.rid) {
-    const up = mkAct(ICON.up, 'Jawaban ini membantu'), dn = mkAct(ICON.down, 'Jawaban ini kurang tepat');
-    if (m.rating) (m.rating === 'up' ? up : dn).classList.add('on');
-    const vote = async (rating, btn) => {
-      if (m.rating) return;
-      let comment = '';
-      if (rating === 'down') comment = (prompt('Apa yang kurang tepat? (boleh dikosongkan)') || '').trim().slice(0, 500);
-      try {
-        const r = await fetch('/api/feedback', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ rid: m.rid, rating, question: (m.q || '').slice(0, 2000), answer: m.content.slice(0, 6000), comment }),
-        });
-        if (!r.ok) throw new Error();
-        m.rating = rating; saveConvs(); btn.classList.add('on');
-        toast('Terima kasih atas masukannya.');
-      } catch (e) { toast('Masukan gagal terkirim. Coba lagi nanti.'); }
-    };
-    up.onclick = () => vote('up', up); dn.onclick = () => vote('down', dn);
-    bar.append(up, dn);
-  }
-  return bar;
-}
-function finalizeBot(B, m) {
-  const ex = el('div', 'extras');
-  const src = buildSources(m.sources); if (src) ex.appendChild(src);
-  if (m.note) { const n = el('div', 'note2'); n.textContent = m.note; ex.appendChild(n); }
-  if (m.escalate && m.wa_url) {
-    const a = el('a', 'wa', ICON.wa + '<span>Tanya admin via WhatsApp</span>');
-    a.href = m.wa_url; a.target = '_blank'; a.rel = 'noopener noreferrer'; ex.appendChild(a);
-  }
-  ex.appendChild(buildActions(m));
-  const stick = nearBottom();
-  B.body.appendChild(ex);
-  if (stick) scrollBottom();
-  if (src) src.addEventListener('toggle', updateToBottom);
-}
-function showError(B, msg, retry) {
-  setState(B, null); B.md.remove();
-  const box = el('div', 'errbox'), t = el('span');
-  t.textContent = msg; box.appendChild(t);
-  if (retry) { const b = el('button', '', ICON.retry + 'Coba lagi'); b.type = 'button'; b.onclick = retry; box.appendChild(b); }
-  B.body.appendChild(box);
-}
-
-// ---------- daftar percakapan ----------
-function groupLabel(ts) {
-  const now = new Date(), day = 864e5;
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  if (ts >= start) return 'Hari ini';
-  if (ts >= start - day) return 'Kemarin';
-  if (ts >= start - 6 * day) return '7 hari terakhir';
-  if (ts >= start - 29 * day) return '30 hari terakhir';
-  return 'Lebih lama';
-}
-function renderList() {
-  const nav = $('#convList'); nav.innerHTML = '';
-  if (!convs.length) { nav.appendChild(el('div', 'empty-convs', 'Belum ada percakapan.<br>Riwayat tersimpan 5 hari lalu terhapus otomatis.')); return; }
-  let last = '';
-  convs.forEach((c) => {
-    const g = groupLabel(c.updated || 0);
-    if (g !== last) { const h = el('div', 'grp'); h.textContent = g; nav.appendChild(h); last = g; }
-    const row = el('div', 'conv' + (cur && cur.id === c.id ? ' on' : ''));
-    const a = el('a'); a.href = '#'; a.textContent = c.title || 'Percakapan';
-    a.onclick = (e) => { e.preventDefault(); if (!busy) openConv(c.id); };
-    const del = el('button', 'ib del', ICON.trash); del.type = 'button'; del.title = 'Hapus'; del.setAttribute('aria-label', 'Hapus percakapan');
-    del.onclick = () => {
-      if (busy && cur && cur.id === c.id) return;
-      if (!confirm('Hapus percakapan ini?')) return;
-      convs = convs.filter((x) => x.id !== c.id); saveConvs();
-      fetch('/api/chat/history?conversation_id=' + encodeURIComponent(c.id), { method: 'DELETE' }).catch(() => {});
-      if (cur && cur.id === c.id) newChat(); else renderList();
-    };
-    row.append(a, del); nav.appendChild(row);
-  });
-}
-function touchConv() {
-  if (!cur) return;
-  cur.updated = Date.now();
-  convs = [cur].concat(convs.filter((c) => c.id !== cur.id));
-  saveConvs(); renderList();
-}
-function dropIfEmpty() {
-  if (cur && !cur.messages.length) { convs = convs.filter((c) => c.id !== cur.id); cur = null; saveConvs(); renderList(); setTitle(); }
-}
-function setEmpty(e) {
-  main.classList.toggle('empty', e);
-  input.placeholder = e ? 'Apa yang ingin Bapak/Ibu tanyakan?' : 'Balas ' + BOT + '…';
-  updateToBottom();
-}
-function setTitle() {
-  const t = cur ? cur.title : 'Percakapan baru';
-  $('#chatTitle').textContent = t;
-  document.title = (cur ? t + ' · ' : '') + BOT;
-}
-function clearMsgs() { msgs.querySelectorAll('.m').forEach((n) => n.remove()); }
-function newChat() {
-  if (busy) stop();
-  cur = null; clearMsgs(); setEmpty(true); setTitle(); renderList(); greet();
-  shell.classList.remove('open');
-  input.value = ''; autosize();
-  if (!TOUCH) input.focus();
-}
-function openConv(id) {
-  const c = convs.find((x) => x.id === id);
-  if (!c) return;
-  cur = c; clearMsgs(); setEmpty(false);
-  c.messages.forEach((m) => {
-    if (m.role === 'user') { addUser(m.content); return; }
-    const B = addBotShell(); setMd(B.md, m.content, m.sources); finalizeBot(B, m);
-  });
-  setTitle(); renderList(); shell.classList.remove('open');
-  requestAnimationFrame(scrollBottom);
-}
-$('#newChat').onclick = newChat;
-$('#newTop').onclick = newChat;
-
-// ---------- kirim ----------
-function setBusy(b) {
-  busy = b;
-  sendBtn.classList.toggle('stop', b);
-  sendBtn.innerHTML = b ? ICON.stop : ICON.send;
-  sendBtn.title = b ? 'Hentikan' : 'Kirim';
-  sendBtn.setAttribute('aria-label', sendBtn.title);
-  sendBtn.disabled = b ? false : !input.value.trim();
-}
-function stop() { if (ctrl) ctrl.abort(); if (curTw) curTw.skip(); }
-
-async function send(text) {
-  text = (text !== undefined ? text : input.value).trim();
-  if (!text || busy) return;
-  if (!cur) {
-    cur = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), title: text.replace(/\s+/g, ' ').slice(0, 60), updated: Date.now(), messages: [] };
-  }
-  const history = cur.messages.filter((m) => m.content).map((m) => ({ role: m.role, content: m.content.slice(0, 800) })).slice(-8);
-  cur.messages.push({ role: 'user', content: text }); touchConv();
-  input.value = ''; autosize(); setEmpty(false); setTitle();
-  const urow = addUser(text);
-  const B = addBotShell();
-  setState(B, 'Mencari di dokumen sekolah…');
-  scrollBottom();
-  setBusy(true);
-  ctrl = new AbortController();
-  let tw = null, acc = '', sources = [], fin = null, streamErr = null, slowT = 0;
-  const ensureTw = () => {
-    if (tw) return;
-    setState(B, null);
-    tw = curTw = makeTypewriter(B.md, () => sources);
-    B.md.addEventListener('click', () => tw.skip());
-  };
-  try {
-    const r = await fetch('/api/chat/stream', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text, history, conversation_id: cur.id }), signal: ctrl.signal,
-    });
-    if (!r.ok || !r.body) {
-      let d = null;
-      try { d = await r.json(); } catch (e) {}
-      if (toLogin(r, d)) return;
-      const det = d && d.detail;
-      throw new Error((typeof det === 'string' ? det : det && det.message) || 'HTTP ' + r.status);
-    }
-    const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = '';
-    const handle = (ev, d) => {
-      if (ev === 'meta') {
-        sources = d.sources || [];
-        setState(B, 'Menyusun jawaban…');
-        slowT = setTimeout(() => { if (!tw) setState(B, 'Memeriksa ketepatan jawaban…'); }, 4000);
-      } else if (ev === 'delta') { ensureTw(); acc += d.text; tw.set(acc); }
-      else if (ev === 'final') fin = d;
-      else if (ev === 'error') streamErr = d.detail || 'Terjadi gangguan. Coba lagi sebentar ya.';
-    };
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf('\n\n')) >= 0) {
-        const block = buf.slice(0, i); buf = buf.slice(i + 2);
-        let ev = 'message', data = '';
-        block.split('\n').forEach((l) => {
-          if (l.startsWith('event:')) ev = l.slice(6).trim();
-          else if (l.startsWith('data:')) data += l.slice(5).trim();
-        });
-        if (data) { try { handle(ev, JSON.parse(data)); } catch (e) {} }
-      }
-    }
-    clearTimeout(slowT);
-    if (fin) {
-      ensureTw();
-      sources = fin.sources || [];
-      tw.finish(fin.answer);
-      await tw.done;
-      const m = { role: 'assistant', content: fin.answer, sources: fin.sources || [], rid: fin.rid, escalate: fin.escalate, wa_url: fin.wa_url, q: text };
-      cur.messages.push(m); touchConv(); finalizeBot(B, m);
-    } else if (acc && streamErr) {
-      tw.finish(acc); await tw.done;
-      const m = { role: 'assistant', content: acc, sources, q: text, note: 'Jawaban terputus. Silakan kirim ulang pertanyaanmu.' };
-      cur.messages.push(m); touchConv(); finalizeBot(B, m);
-    } else {
-      throw new Error(streamErr || 'Koneksi terputus. Coba lagi sebentar ya.');
-    }
-  } catch (e) {
-    clearTimeout(slowT);
-    if (e.name === 'AbortError') {
-      if (tw && acc) {
-        tw.finish(acc); tw.skip(); await tw.done;
-        const m = { role: 'assistant', content: acc, sources, q: text, note: 'Dihentikan.' };
-        cur.messages.push(m); touchConv(); finalizeBot(B, m);
-      } else {  // dihentikan sebelum ada jawaban: teks kembali ke kotak tulis
-        B.row.remove(); urow.remove(); cur.messages.pop(); touchConv(); dropIfEmpty();
-        if (!cur) setEmpty(true);
-        input.value = text; autosize();
-      }
-    } else {
-      if (tw) tw.stop();
-      cur.messages.pop(); touchConv(); dropIfEmpty();  // pesan gagal tidak masuk riwayat
-      const msg = (e instanceof TypeError) ? 'Koneksi terputus. Periksa internet lalu coba lagi.' : e.message;
-      showError(B, msg, () => { B.row.remove(); urow.remove(); send(text); });
-    }
-  } finally {
-    ctrl = null; curTw = null; setBusy(false);
-    if (!TOUCH) input.focus();
-  }
-}
-
-$('#composer').addEventListener('submit', (e) => { e.preventDefault(); if (busy) stop(); else send(); });
-$('#composer').addEventListener('click', (e) => { if (e.target === e.currentTarget || e.target.classList.contains('cbar')) input.focus(); });
-input.addEventListener('input', autosize);
-input.addEventListener('keydown', (e) => {
-  // HP/tablet: Enter = baris baru. Desktop: Enter kirim, Shift+Enter baris baru.
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !TOUCH) { e.preventDefault(); if (!busy) send(); }
-});
-QUICK.forEach((q) => {
-  const b = el('button', 'chip'); b.type = 'button'; b.textContent = q;
-  b.onclick = () => send(q);
-  $('#chips').appendChild(b);
-});
-
-function updateToBottom() { $('#toBottom').classList.toggle('show', !main.classList.contains('empty') && !nearBottom()); }
-scroller.addEventListener('scroll', updateToBottom, { passive: true });
-$('#toBottom').onclick = () => scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
-
-// ---------- status dan unggah dokumen (admin) ----------
-async function refreshStatus() {
-  try {
-    const d = await (await fetch('/api/health')).json();
-    $('#status').textContent = d.index === 'indexing' ? 'Mengindeks dokumen…' : d.chunks + ' potongan dokumen';
-  } catch (e) { $('#status').textContent = 'Server tidak terhubung'; }
-}
-function adminHeaders() {  // hanya mode lokal tanpa SSO; dengan SSO, peran admin dibaca dari sesi
-  let t = '';
-  try { t = sessionStorage.getItem('tk-admin') || ''; } catch (e) {}
-  return t ? { 'X-Admin-Token': t } : {};
-}
-$('#upBtn').onclick = () => $('#file').click();
-$('#file').addEventListener('change', async (e) => {
-  const files = Array.from(e.target.files);
-  e.target.value = '';
-  if (!files.length) return;
-  const fd = new FormData();
-  files.forEach((f) => fd.append('files', f));
-  toast('Mengunggah…', 60000);
-  try {
-    const r = await fetch('/api/upload', { method: 'POST', body: fd, headers: adminHeaders() });
-    const d = await r.json();
-    if (toLogin(r, d)) return;
-    if (r.status === 401) {
-      const t = (prompt('Masukkan token admin untuk mengunggah dokumen:') || '').trim();
-      try { t ? sessionStorage.setItem('tk-admin', t) : sessionStorage.removeItem('tk-admin'); } catch (e) {}
-      toast(t ? 'Token disimpan. Silakan pilih file lagi.' : 'Unggah dibatalkan.', 4000);
-      return;
-    }
-    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
-    const rep = d.replaced && d.replaced.length ? ' (' + d.replaced.length + ' menggantikan versi lama)' : '';
-    const skip = d.skipped && d.skipped.length ? ', ' + d.skipped.length + ' dilewati' : '';
-    toast('Tersimpan: ' + d.saved.length + ' file' + rep + skip + '. Sedang mengindeks…', 600000);
-    refreshStatus();
-    let st = 'indexing', info = null;
-    for (let i = 0; i < 600 && st === 'indexing'; i++) {
-      await new Promise((res) => setTimeout(res, 2000));
-      try { info = await (await fetch('/api/health')).json(); st = info.index; } catch (e) {}
-    }
-    refreshStatus();
-    if (st === 'error') toast('Unggahan bermasalah. Lihat "Status index" di dasbor admin.', 6000);
-    else if (st === 'indexing') toast('Indexing masih berjalan. Cek lagi nanti.', 5000);
-    else {
-      const docs = await fetch('/api/docs?limit=1', { headers: adminHeaders() }).then((x) => x.json()).catch(() => ({}));
-      const bad = d.saved.filter((n) => (docs.unreadable || []).includes(n));
-      if (bad.length) toast('Tidak terbaca, jadi tidak dipakai: ' + bad.join(', '), 8000);
-      else toast('Selesai: ' + (info ? info.chunks : '?') + ' potongan siap dipakai.');
-    }
-  } catch (err) { toast('Gagal: ' + err.message, 5000); }
-});
-
-greet(); renderList(); setTitle(); refreshStatus(); autosize(); loadHistory(); loadAccount();
-if (!TOUCH) input.focus();
-</script>
-</body>
-</html>
-"""
+WEB_DIR = Path(__file__).resolve().parent / "web"
+HTML_PAGE = (WEB_DIR / "chat.html").read_text(encoding="utf-8")
+ADMIN_PAGE = (WEB_DIR / "admin.html").read_text(encoding="utf-8")
+FIX_PAGE = (WEB_DIR / "perbaiki.html").read_text(encoding="utf-8")
 
 
 # ============================================================
 # DASHBOARD ADMIN
 # ============================================================
-ADMIN_PAGE = r"""<!doctype html>
-<html lang="id">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
-<title>Dashboard · __BOT__</title>
-<style>
-:root { --bg:#faf7fd; --card:#fff; --text:#1e1029; --t2:#665078; --t3:#9a86ad; --b:#ecdcf5; --a:#9333ea; --soft:#f3e8ff; --red:#b91c1c; --green:#15803d; }
-* { box-sizing: border-box; }
-body { margin:0; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; background:var(--bg); color:var(--text); }
-.wrap { max-width: 1060px; margin: 0 auto; padding: 22px 16px 40px; }
-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:18px; }
-h1 { font-size:20px; margin:0; } h1 small { display:block; font-size:12px; color:var(--t3); font-weight:500; }
-select, button { font:inherit; font-size:13px; padding:7px 11px; border-radius:9px; border:1px solid var(--b); background:#fff; color:var(--t2); cursor:pointer; }
-.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin-bottom:14px; }
-.card { background:var(--card); border:1px solid var(--b); border-radius:14px; padding:14px 16px; }
-.k { font-size:11.5px; color:var(--t3); font-weight:600; text-transform:uppercase; letter-spacing:.03em; }
-.v { font-size:26px; font-weight:800; margin-top:4px; font-variant-numeric: tabular-nums; }
-.v small { font-size:12px; color:var(--t3); font-weight:600; white-space:nowrap; }
-.two { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-bottom:14px; }
-@media (max-width:760px) { .two { grid-template-columns:1fr; } }
-h2 { font-size:14px; margin:0 0 10px; } .hint { font-size:12px; color:var(--t3); margin:-4px 0 10px; }
-.bars { display:flex; align-items:flex-end; gap:4px; height:140px; padding-top:8px; }
-.bar { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; height:100%; min-width:0; }
-.bar i { display:block; width:100%; max-width:34px; background:var(--a); border-radius:5px 5px 0 0; min-height:2px; }
-.bar span { font-size:9.5px; color:var(--t3); margin-top:4px; white-space:nowrap; }
-.bar b { font-size:10px; color:var(--t2); margin-bottom:2px; font-variant-numeric: tabular-nums; }
-table { width:100%; border-collapse:collapse; font-size:13px; }
-td, th { text-align:left; padding:7px 6px; border-bottom:1px solid var(--b); vertical-align:top; }
-th { font-size:11.5px; color:var(--t3); } td.n { text-align:right; font-variant-numeric: tabular-nums; width:48px; }
-.empty { color:var(--t3); font-size:13px; padding:6px 0; }
-.err { color:var(--red); } .ok { color:var(--green); }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <h1>Dashboard __BOT__<small>__SCHOOL__</small></h1>
-    <div><select id="days"><option value="1">24 jam</option><option value="7" selected>7 hari</option><option value="30">30 hari</option><option value="90">90 hari</option></select>
-    <button id="reload">Muat ulang</button> <button id="logout">Keluar</button></div>
-  </header>
-  <div id="msg" class="empty">Memuat…</div>
-  <div id="content" hidden>
-    <div class="grid" id="cards"></div>
-    <div class="card" style="margin-bottom:14px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-        <h2 style="margin:0">Dokumen RAG <small id="docState" style="color:var(--t3);font-weight:600"></small></h2>
-        <button id="docUp">Unggah dokumen</button><input type="file" id="docFile" multiple hidden
-          accept=".pdf,.docx,.xlsx,.pptx,.csv,.txt,.md,.jpg,.jpeg,.png,.webp">
-      </div>
-      <p class="hint" style="margin-top:8px">Unggah file bernama sama = ganti versi (versi lama diarsipkan). Hapus = dipindah ke arsip. Maks 5 file, 10 MB per file.</p>
-      <div style="overflow-x:auto"><table id="docs"></table></div>
-      <input type="file" id="docSwap" hidden>
-      <details style="margin-top:12px"><summary style="cursor:pointer;font-size:13px">Arsip: versi lama dan dokumen terhapus</summary>
-        <div style="overflow-x:auto"><table id="arch"></table></div></details>
-    </div>
-    <div class="two">
-      <div class="card"><h2>Pertanyaan per hari</h2><div class="bars" id="bars"></div></div>
-      <div class="card"><h2>Jenis permintaan</h2><table id="kinds"></table></div>
-    </div>
-    <div class="two">
-      <div class="card"><h2>Dialihkan ke admin</h2><p class="hint">Pertanyaan yang belum bisa dijawab dari dokumen: lengkapi dokumennya.</p><table id="esc"></table></div>
-      <div class="card"><h2>Pertanyaan terpopuler</h2><p class="hint">Kandidat FAQ dan pertanyaan cepat di halaman chat.</p><table id="top"></table></div>
-    </div>
-    <div class="card" style="margin-bottom:14px"><h2>Model &amp; kuota Groq</h2><p class="hint">Kuota dihitung server ini sejak dinyalakan (jendela 1 menit / 24 jam). Groq tetap penentu akhir.</p><div style="overflow-x:auto"><table id="quota"></table></div></div>
-    <div class="two">
-      <div class="card"><h2>Umpan balik "Kurang tepat"</h2><table id="fb"></table></div>
-      <div class="card"><h2>Kesehatan sistem</h2><table id="sys"></table></div>
-    </div>
-  </div>
-</div>
-<dialog id="editor" aria-labelledby="edName" style="width:min(820px,94vw);border:1px solid var(--b);border-radius:14px;padding:16px">
-  <h2 id="edName"></h2>
-  <textarea id="edText" aria-label="Isi dokumen" style="width:100%;height:55vh;font:13px/1.5 ui-monospace,monospace"></textarea>
-  <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px"><button id="edCancel">Batal</button><button id="edSave">Simpan</button></div>
-</dialog>
-<script>
-const $ = (s) => document.querySelector(s);
-const KIND = { chat: 'Dijawab dari dokumen', cache_hit: 'Dari cache', smalltalk: 'Sapaan', out_of_scope: 'Di luar lingkup (ditolak)',
-               web: 'Pencarian web', fresh_refused: 'Fakta terkini (ditolak)', chat_error: 'Error', empty_answer: 'Jawaban kosong' };
-const REASON = { tidak_ada_di_dokumen: 'Tidak ada di dokumen', topik_penting_tanpa_rujukan: 'Topik penting tanpa rujukan',
-                 angka_tidak_ada_di_konteks: 'Angka tidak ada di dokumen' };
-const pct = (x) => x == null ? '–' : (x * 100).toFixed(1) + '%';
-const ms = (x) => x == null ? '–' : (x >= 1000 ? (x / 1000).toFixed(1) + ' s' : Math.round(x) + ' ms');
-const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-function token() { let t = ''; try { t = sessionStorage.getItem('tk-admin') || ''; } catch (e) {} return t; }
-function rows(el, list, empty) {
-  el.innerHTML = list.length ? list.join('') : '<tr><td class="empty">' + empty + '</td></tr>';
-}
-async function load() {
-  $('#msg').hidden = false; $('#msg').textContent = 'Memuat…';
-  const t = token();
-  const r = await fetch('/api/stats?days=' + $('#days').value, { headers: t ? { 'X-Admin-Token': t } : {} });
-  if (r.status === 401) {
-    let d = null; try { d = await r.json(); } catch (e) {}
-    const u = d && d.detail && d.detail.login_url;
-    if (u) { location.href = u; return; }  // SSO: masuk lewat web utama
-    const p = (prompt('Token admin (mode lokal tanpa SSO):') || '').trim();
-    try { p ? sessionStorage.setItem('tk-admin', p) : sessionStorage.removeItem('tk-admin'); } catch (e) {}
-    if (p) return load();
-    $('#msg').textContent = 'Token admin dibutuhkan.'; return;
-  }
-  if (!r.ok) { $('#msg').textContent = 'Gagal memuat (HTTP ' + r.status + ').'; return; }
-  const d = await r.json();
-  $('#msg').hidden = true; $('#content').hidden = false;
-  loadDocs();
-  const fbTot = d.feedback.up + d.feedback.down;
-  $('#cards').innerHTML = [
-    ['Total pertanyaan', d.total],
-    ['Dialihkan ke admin', pct(d.escalation_rate)],
-    ['Dari cache', pct(d.cache_hit_rate)],
-    ['Latensi p50', ms(d.latency_ms.p50) + ' <small>p95 ' + ms(d.latency_ms.p95) + '</small>'],
-    ['Umpan balik positif', fbTot ? pct(d.feedback.up / fbTot) + ' <small>n=' + fbTot + '</small>' : '–'],
-    ['Dokumen di index', d.index.chunks + ' <small>chunk</small>'],
-  ].map(([k, v]) => '<div class="card"><div class="k">' + k + '</div><div class="v">' + v + '</div></div>').join('');
-  const max = Math.max(1, ...d.per_day.map((x) => x.count));
-  const step = Math.ceil(d.per_day.length / 15);
-  $('#bars').innerHTML = d.per_day.map((x, i) =>
-    '<div class="bar" title="' + x.date + ': ' + x.count + '"><b>' + (x.count || '') + '</b><i style="height:' + (x.count / max * 100) + '%"></i><span>' +
-    (i % step === 0 ? x.date.slice(5) : '') + '</span></div>').join('');
-  rows($('#kinds'), Object.entries(d.by_kind).sort((a, b) => b[1] - a[1]).map(([k, n]) =>
-    '<tr><td>' + esc(KIND[k] || k) + '</td><td class="n">' + n + '</td></tr>'), 'Belum ada data.');
-  const nolog = d.questions_logged ? 'Belum ada.' : 'Isi pertanyaan tidak dicatat (LOG_QUESTIONS=0).';
-  rows($('#esc'), d.top_escalated.map((x) => '<tr><td>' + esc(x.q) + '</td><td class="n">' + x.n + '</td></tr>'), nolog);
-  rows($('#top'), d.top_questions.map((x) => '<tr><td>' + esc(x.q) + '</td><td class="n">' + x.n + '</td></tr>'), nolog);
-  rows($('#fb'), d.feedback.recent_down.map((f) => '<tr><td>' + esc(f.q || '–') + (f.comment ? '<br><small style="color:var(--t2)">“' + esc(f.comment) + '”</small>' : '') +
-    '</td><td class="n" style="width:90px"><small>' + esc((f.ts || '').slice(0, 10)) + '</small></td></tr>'), 'Belum ada.');
-  const bar = (u, lim) => lim ? '<span style="display:inline-block;width:60px;height:6px;border-radius:3px;background:var(--b);vertical-align:middle;margin-right:6px"><i style="display:block;height:100%;border-radius:3px;width:' +
-    Math.min(100, u / lim * 100) + '%;background:' + (u / lim > .8 ? 'var(--red)' : 'var(--a)') + '"></i></span>' + u + ' / ' + lim.toLocaleString('id') : u + ' <small style="color:var(--t3)">(tanpa limit lokal)</small>';
-  const role = (m) => m === d.chains.answer[0] ? 'Jawaban utama' : d.chains.answer.includes(m) ? 'Cadangan jawaban' :
-    d.chains.rewrite.includes(m) ? 'Tulis ulang' : m === d.chains.guard ? 'Penjaga prompt (' + d.chains.guard_mode + ')' :
-    m === d.chains.safeguard ? 'Hakim kedua' : 'Tidak dipakai';
-  rows($('#quota'), ['<tr><th>Model</th><th>Peran</th><th>Jawaban (' + d.days + ' hari)</th><th>Request / menit</th><th>Request / hari</th><th>Token / menit</th><th>Status</th></tr>'].concat(
-    d.quota.map((q) => '<tr><td><code style="font-size:12px">' + esc(q.model) + '</code></td><td>' + role(q.model) + '</td><td class="n">' + (d.by_model[q.model] || 0) +
-      '</td><td>' + bar(q.req_min, q.rpm) + '</td><td>' + bar(q.req_day, q.rpd) + '</td><td>' + bar(q.tok_min, q.tpm) + '</td><td>' +
-      (q.cooldown_s ? '<span class="err">jeda ' + q.cooldown_s + ' dtk</span>' : '<span class="ok">siap</span>') + '</td></tr>')), '');
-  const errs = Object.entries(d.errors).map(([k, n]) => k + ': ' + n).join(', ');
-  rows($('#sys'), [
-    ['Status index', d.index.state === 'error' ? '<span class="err">error: ' + esc(d.index.message) + '</span>' : '<span class="ok">' + esc(d.index.state) + '</span>'],
-    ['Waktu ke token pertama (p50)', ms(d.latency_ms.ttft_p50)],
-    ['Pencarian web (p50)', ms(d.latency_ms.web_p50)],
-    ['Jawaban tanpa rujukan dokumen', pct(d.no_citation_rate)],
-    ['Alasan dialihkan', Object.entries(d.escalation_reasons).map(([k, n]) => esc(REASON[k] || k) + ': ' + n).join('<br>') || '–'],
-    ['Token Groq (input / output)', d.tokens.prompt.toLocaleString('id') + ' / ' + d.tokens.completion.toLocaleString('id')],
-    ['Pindah ke model cadangan', Object.entries(d.fallbacks).map(([k, n]) => esc(k) + ': ' + n).join('<br>') || '–'],
-    ['Penjaga prompt', (d.guard.checked || 0) + ' diperiksa, ' + (d.guard.flagged || 0) + ' terdeteksi (' + esc(d.chains.guard_mode) + ')'],
-    ['Error', errs ? '<span class="err">' + esc(errs) + '</span>' : '<span class="ok">tidak ada</span>'],
-  ].map(([k, v]) => '<tr><td>' + k + '</td><td>' + v + '</td></tr>'), '');
-}
-// ---------- dokumen RAG (CRUD) ----------
-function upload(files) {
-  const fd = new FormData(); files.forEach((f) => fd.append('files', f));
-  return docRequest('/api/upload', { method: 'POST', body: fd }, 'mengunggah dan mengindeks…');
-}
-const authHeaders = () => { const t = token(); return t ? { 'X-Admin-Token': t } : {}; };
-const size = (b) => b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
-async function loadDocs() {
-  const r = await fetch('/api/docs?limit=1', { headers: authHeaders(), cache: 'no-store' });
-  if (!r.ok) { $('#docState').textContent = '(gagal memuat: HTTP ' + r.status + ')'; return null; }
-  const d = await r.json();
-  $('#docState').textContent = '· ' + (d.state === 'indexing' ? 'sedang mengindeks…' : d.state === 'error' ? 'bermasalah, lihat Status index (Muat ulang)' : d.files.length + ' file, ' + d.chunks + ' potongan');
-  rows($('#docs'), d.file_info.map((f) => '<tr><td>' + esc(f.name) + (d.unreadable.includes(f.name) ? ' <small class="err">tidak terbaca</small>' : '') + '</td><td class="n" style="width:80px">' + size(f.size) +
-    '</td><td style="width:130px"><small>' + esc(f.modified.replace('T', ' ')) + '</small></td>' +
-    '<td style="text-align:right;white-space:nowrap"><button data-dl="' + esc(f.name) + '">Unduh</button> ' +
-    (/\.(txt|md|csv)$/i.test(f.name) ? '<button data-edit="' + esc(f.name) + '">Edit</button> ' : '') +
-    '<button data-swap="' + esc(f.name) + '">Ganti file</button> ' +
-    '<button data-del="' + esc(f.name) + '">Hapus</button></td></tr>'), 'Belum ada dokumen.');
-  loadArchive();
-  return d;
-}
-async function loadArchive() {
-  const r = await fetch('/api/archive', { headers: authHeaders(), cache: 'no-store' });
-  const list = r.ok ? await r.json() : [];
-  rows($('#arch'), list.map((f) => '<tr><td>' + esc(f.file_name) + '</td><td class="n" style="width:80px">' + size(f.file_size_bytes || 0) +
-    '</td><td style="width:130px"><small>' + esc((f.uploaded_at || '').slice(0, 10)) + '</small></td>' +
-    '<td style="text-align:right;white-space:nowrap"><button data-res="' + esc(f.file_name) + '">Pulihkan</button> ' +
-    '<button data-purge="' + esc(f.file_name) + '">Hapus permanen</button></td></tr>'), r.ok ? 'Arsip kosong.' : 'Arsip gagal dimuat.');
-}
-async function untilIndexed() {  // /api/health: status index tanpa membaca Firestore
-  for (let i = 0; i < 300; i++) {
-    const h = await fetch('/api/health', { cache: 'no-store' }).then((r) => r.json()).catch(() => ({}));
-    if (h.index !== 'indexing') break;
-    await new Promise((res) => setTimeout(res, 2000));
-  }
-  await loadDocs();
-}
-async function docRequest(url, opts, okMsg) {
-  const r = await fetch(url, { ...opts, headers: authHeaders() });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) { alert('Gagal: ' + ((typeof d.detail === 'string' ? d.detail : d.detail && d.detail.message) || 'HTTP ' + r.status)); return false; }
-  $('#docState').textContent = '· ' + okMsg;
-  untilIndexed();  // latar: dialog edit bisa langsung ditutup
-  return true;
-}
-$('#docUp').onclick = () => $('#docFile').click();
-$('#docFile').onchange = async (e) => {
-  const files = Array.from(e.target.files); e.target.value = '';
-  if (files.length) await upload(files);
-};
-const ext = (n) => n.slice(n.lastIndexOf('.')).toLowerCase();
-$('#docSwap').onchange = async (e) => {  // isi file baru, nama tetap
-  const f = e.target.files[0], name = e.target.dataset.name; e.target.value = '';
-  if (!f) return;
-  if (ext(f.name) !== ext(name)) { alert('Jenis file harus sama (' + ext(name) + ').'); return; }
-  await upload([new File([f], name, { type: f.type })]);
-};
-$('#edCancel').onclick = () => $('#editor').close();
-$('#edSave').onclick = async () => {
-  $('#edSave').disabled = true;
-  try { if (await upload([new File([$('#edText').value], $('#edName').textContent, { type: 'text/plain' })])) $('#editor').close(); }
-  finally { $('#edSave').disabled = false; }
-};
-$('#arch').onclick = async (e) => {
-  const b = e.target.closest('button'); if (!b) return;
-  const name = b.dataset.res || b.dataset.purge, url = '/api/archive/' + encodeURIComponent(name);
-  if (b.dataset.res) {
-    if (confirm('Pulihkan "' + name + '"? Versi yang aktif sekarang dipindah ke arsip.')) await docRequest(url + '/restore', { method: 'POST' }, 'memulihkan dan mengindeks…');
-  } else if (confirm('Hapus permanen "' + name + '"? Tidak bisa dikembalikan.')) await docRequest(url, { method: 'DELETE' }, 'menghapus…');
-};
-$('#docs').onclick = async (e) => {
-  const b = e.target.closest('button'); if (!b) return;
-  if (b.dataset.del) {
-    if (!confirm('Hapus "' + b.dataset.del + '" dari basis pengetahuan? File dipindah ke arsip.')) return;
-    await docRequest('/api/docs/' + encodeURIComponent(b.dataset.del), { method: 'DELETE' }, 'menghapus dan mengindeks ulang…');
-  } else if (b.dataset.swap) {
-    $('#docSwap').dataset.name = b.dataset.swap; $('#docSwap').accept = ext(b.dataset.swap); $('#docSwap').click();
-  } else if (b.dataset.edit) {
-    const r = await fetch('/api/docs/' + encodeURIComponent(b.dataset.edit), { headers: authHeaders(), cache: 'no-store' });
-    if (!r.ok) { alert('Gagal membuka (HTTP ' + r.status + ').'); return; }
-    let text;
-    try { text = new TextDecoder('utf-8', { fatal: true }).decode(await r.arrayBuffer()); }
-    catch (err) { alert('File ini bukan teks UTF-8. Unduh, perbaiki, lalu pakai Ganti file.'); return; }
-    $('#edName').textContent = b.dataset.edit; $('#edText').value = text; $('#editor').showModal();
-  } else if (b.dataset.dl) {
-    const r = await fetch('/api/docs/' + encodeURIComponent(b.dataset.dl), { headers: authHeaders() });
-    if (!r.ok) { alert('Gagal mengunduh (HTTP ' + r.status + ').'); return; }
-    const a = document.createElement('a'); a.href = URL.createObjectURL(await r.blob()); a.download = b.dataset.dl;
-    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-  }
-};
-
-$('#reload').onclick = load; $('#days').onchange = load;
-$('#logout').onclick = () => { try { sessionStorage.removeItem('tk-admin'); } catch (e) {} location.reload(); };
-load().catch(() => { $('#msg').textContent = 'Server tidak bisa dihubungi.'; });
-</script>
-</body>
-</html>
-"""
 
 
 # ============================================================

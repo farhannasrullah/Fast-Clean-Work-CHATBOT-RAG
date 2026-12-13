@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Perbaiki jawaban · __BOT__</title>
+<style>
+:root { --bg:#faf7fd; --card:#fff; --text:#1e1029; --t2:#665078; --t3:#7b6690; --b:#ecdcf5; --a:#7e22ce; --soft:#f3e8ff; --red:#b91c1c; --green:#15803d; }
+* { box-sizing: border-box; }
+body { margin:0; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }
+.wrap { max-width: 820px; margin: 0 auto; padding: 22px 16px 40px; }
+header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
+h1 { font-size:20px; margin:0; } h1 small { display:block; font-size:12px; color:var(--t3); font-weight:500; }
+h2 { font-size:14px; margin:0 0 4px; }
+select, button, a.btn { font:inherit; font-size:13px; min-height:40px; padding:8px 13px; border-radius:9px; border:1px solid var(--b); background:#fff; color:var(--t2); cursor:pointer; }
+a.btn { display:inline-flex; align-items:center; text-decoration:none; }
+button.main { background:var(--a); border-color:var(--a); color:#fff; font-weight:600; }
+button:disabled { opacity:.6; cursor:wait; }
+.card { background:var(--card); border:1px solid var(--b); border-radius:14px; padding:14px 16px; margin-bottom:14px; }
+.hint { font-size:12.5px; color:var(--t3); margin:0 0 8px; }
+.note { font-size:13px; color:var(--t2); margin:0 0 14px; }
+ul { list-style:none; margin:0; padding:0; }
+li { display:flex; gap:12px; align-items:flex-start; justify-content:space-between; padding:11px 0; border-top:1px solid var(--b); }
+li > div { min-width:0; overflow-wrap:anywhere; }
+.q { font-weight:600; font-size:14px; }
+.meta { font-size:12px; color:var(--t3); }
+.done { color:var(--green); font-weight:600; }
+.ans { font-size:13px; color:var(--t2); white-space:pre-wrap; margin:6px 0 0; }
+summary { cursor:pointer; font-size:12.5px; color:var(--a); }
+.empty { color:var(--t3); font-size:13px; }
+#status { font-size:13px; margin:0 0 12px; } #status:empty { display:none; }
+.err { color:var(--red); } .ok { color:var(--green); }
+dialog { width:min(560px,94vw); border:1px solid var(--b); border-radius:14px; padding:18px; color:var(--text); }
+dialog::backdrop { background:rgba(30,16,41,.45); }
+label { display:block; font-size:13px; font-weight:600; margin:12px 0 4px; }
+input, textarea { width:100%; font:inherit; font-size:16px; padding:9px 11px; border:1px solid var(--b); border-radius:9px; color:var(--text); }
+textarea { resize:vertical; }
+.actions { display:flex; gap:8px; justify-content:flex-end; margin-top:12px; }
+@media (max-width:520px) { li { flex-direction:column; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Perbaiki jawaban<small>__BOT__ · __SCHOOL__</small></h1>
+    <div><label for="days" style="position:absolute;left:-9999px">Rentang waktu</label>
+    <select id="days"><option value="7">7 hari</option><option value="30" selected>30 hari</option><option value="90">90 hari</option></select>
+    <a class="btn" href="/admin">Kembali ke dasbor</a></div>
+  </header>
+  <p class="note">Jawaban yang disimpan masuk ke dokumen <b>faq-perbaikan.md</b> dan langsung dipakai __BOT__. Semua orang tua bisa membacanya, jadi jangan tulis data pribadi anak. Kalau dokumen lain memuat angka atau jadwal lama, perbaiki juga dokumen itu di dasbor.</p>
+  <p id="status" role="status" aria-live="polite">Memuat…</p>
+  <section class="card"><h2>Belum terjawab</h2><p class="hint">Pertanyaan yang dialihkan ke admin, paling sering di atas. Daftar diperbarui tiap 10 menit.</p><ul id="unanswered"></ul></section>
+  <section class="card"><h2>Dinilai kurang tepat</h2><p class="hint">Jawaban yang diberi tanda "Kurang tepat" oleh pengguna, terbaru di atas.</p><ul id="down"></ul></section>
+</div>
+<dialog id="dlg" aria-labelledby="dlgTitle">
+  <form id="form">
+    <h2 id="dlgTitle">Tulis jawaban</h2>
+    <label for="fq">Pertanyaan</label>
+    <input id="fq" required maxlength="300" autocomplete="off">
+    <label for="fa">Jawaban yang benar</label>
+    <textarea id="fa" required maxlength="1500" rows="7" aria-describedby="faHint formErr"></textarea>
+    <p class="hint" id="faHint">Tulis lengkap dalam kalimat, maksimal 1500 karakter.</p>
+    <p class="err" id="formErr" role="alert" style="font-size:13px;margin:6px 0 0"></p>
+    <div class="actions"><button type="button" id="cancel">Batal</button><button class="main" id="saveBtn">Simpan</button></div>
+  </form>
+</dialog>
+<script>
+const $ = (s) => document.querySelector(s);
+function token() { try { return sessionStorage.getItem('tk-admin') || ''; } catch (e) { return ''; } }
+const headers = (extra) => { const t = token(); return Object.assign(t ? { 'X-Admin-Token': t } : {}, extra); };
+function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; }
+function say(text, cls) { $('#status').textContent = text; $('#status').className = cls || ''; }
+let asked = '';
+
+function item(x, lines) {  // satu baris daftar; semua teks pengguna lewat textContent
+  const li = el('li'), box = el('div'), meta = el('div', 'meta', x.n ? x.n + '× ditanyakan' : (x.ts || '').slice(0, 10));
+  box.append(el('div', 'q', x.q || 'Pertanyaan tidak dicatat'), meta, ...lines);
+  if (x.fix) meta.append(' · ', el('span', 'done', 'Sudah dijawab'));
+  const b = el('button', x.fix ? '' : 'main', x.fix ? 'Ubah jawaban' : 'Tulis jawaban');
+  b.type = 'button';
+  b.onclick = () => {
+    asked = x.q || '';
+    $('#fq').value = x.fix ? x.fix.question : asked;
+    $('#fa').value = x.fix ? x.fix.answer : '';
+    $('#formErr').textContent = '';
+    $('#dlg').showModal();
+    (asked ? $('#fa') : $('#fq')).focus();
+  };
+  li.append(box, b);
+  return li;
+}
+function fill(ul, list, empty) { ul.replaceChildren(...(list.length ? list : [el('li', 'empty', empty)])); }
+
+async function load() {
+  const r = await fetch('/api/fix?days=' + $('#days').value, { headers: headers(), cache: 'no-store' });
+  if (r.status === 401) { location.href = '/admin'; return; }  // dasbor yang mengurus login / token
+  if (!r.ok) { say('Gagal memuat (HTTP ' + r.status + ').', 'err'); return; }
+  const d = await r.json();
+  const none = d.questions_logged ? 'Tidak ada. Semua pertanyaan terjawab.' : 'Isi pertanyaan tidak dicatat (LOG_QUESTIONS=0).';
+  fill($('#unanswered'), d.unanswered.map((x) => item(x, [])), none);
+  fill($('#down'), d.downvoted.map((x) => {
+    const lines = [];
+    if (x.comment) lines.push(el('div', 'ans', 'Komentar: ' + x.comment));
+    if (x.a) { const det = el('details'); det.append(el('summary', '', 'Jawaban bot waktu itu'), el('p', 'ans', x.a)); lines.push(det); }
+    return item(x, lines);
+  }), 'Belum ada.');
+  if ($('#status').textContent === 'Memuat…') say('');
+}
+
+$('#cancel').onclick = () => $('#dlg').close();
+$('#form').onsubmit = async (e) => {
+  e.preventDefault();
+  const btn = $('#saveBtn');
+  btn.disabled = true; btn.textContent = 'Menyimpan…'; $('#formErr').textContent = '';
+  try {
+    const r = await fetch('/api/faq', { method: 'POST', headers: headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ question: $('#fq').value, answer: $('#fa').value, asked }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(typeof d.detail === 'string' ? d.detail : (d.detail && d.detail.message) || 'Gagal menyimpan (HTTP ' + r.status + ').');
+    $('#dlg').close();
+    say(d.indexing ? 'Tersimpan. Masih diindeks, sebentar lagi dipakai.' : 'Tersimpan dan sudah dipakai untuk menjawab.', 'ok');
+    await load();
+  } catch (err) {  // isian tetap ada supaya bisa dicoba lagi
+    $('#formErr').textContent = err instanceof TypeError ? 'Server tidak bisa dihubungi.' : err.message;
+  } finally { btn.disabled = false; btn.textContent = 'Simpan'; }
+};
+$('#days').onchange = () => { say('Memuat…'); load(); };
+load().catch(() => say('Server tidak bisa dihubungi.', 'err'));
+</script>
+</body>
+</html>

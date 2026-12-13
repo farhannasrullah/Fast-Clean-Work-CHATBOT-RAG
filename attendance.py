@@ -67,6 +67,12 @@ def asks_data(question: str) -> bool:
 _PERIOD = re.compile(rf"hari ini|kemarin(?: lusa)?|(?:minggu|bulan) (?:ini|lalu|kemarin)|"
                      rf"(?:tanggal )?\d{{1,2}}(?: (?:{'|'.join(MONTHS)})(?: \d{{4}})?|/\d{{1,2}}(?:/\d{{4}})?)|"
                      rf"tanggal \d{{1,2}}|\d{{4}}-\d{{2}}-\d{{2}}")
+# hari atau bulan singkat yang belum didukung: tanya ulang, jangan dijawab dengan hari ini
+_OTHER_DAY = re.compile(r"\b(?:senin|selasa|rabu|kamis|jum'?at|sabtu|ahad|hari minggu)\b|"
+                        r"\b\d{1,2} ?(?:jan|feb|mar|apr|jun|jul|agu|agt|sep|okt|nov|des)\b")
+# kata pertanyaan, bukan nama anak. "Hari"/"Putri" tetap nama, kecuali dalam frasa umum di bawahnya
+_NOT_NAMES = {"ini", "data", "anak", "siapa"}
+_GENERIC = re.compile(r"\b(?:per|tiap|setiap) hari\b|\bhari (?=kemarin|tadi|itu)|\bputra[ /-]*(?:dan |atau )?putri\b")
 _FILLER = {"kalau", "kalo", "terus", "lalu", "dan", "yang", "bagaimana", "gimana", "dengan", "untuk", "nah", "ya"}
 
 
@@ -96,6 +102,8 @@ def parse_dates(question: str, today: date) -> list[str] | None:
     except ValueError:
         return None
     if re.search(r"tanggal \d", q):
+        return None
+    if not re.search(r"hari ini|kemarin|tadi", q) and _OTHER_DAY.search(q):
         return None
     return [(today - timedelta(days=1) if "kemarin" in q else today).isoformat()]
 
@@ -152,7 +160,8 @@ def _gather(dates: list[str], token: str) -> tuple[list[dict], dict[str, bool]]:
             key = next(((day, i) for i in ids if (day, i) in merged), (day, ids[0]))
             merged[key] = {**merged.get(key, {}), **{k: v for k, v in row.items()
                            if v not in (None, "", "-") or (name == "backend" and k in ("check_in_time", "check_out_time") and v is None)}}
-    return list(merged.values()), ok
+    # MENUNGGU tanpa jam masuk = dikosongkan guru di backend ("Belum Tercatat")
+    return [r for r in merged.values() if r.get("status") != "MENUNGGU" or r.get("check_in_time")], ok
 
 
 # ---------------- jawaban ----------------
@@ -227,7 +236,7 @@ def reply(question: str, user: dict | None, token: str, today: date | None = Non
     late_only = bool(re.search(r"\b(telat|terlambat)\b", q))
     out: list[str] = []
     if staff:
-        words = set(re.findall(r"\w{3,}", q))
+        words = set(re.findall(r"\w{3,}", _PERIOD.sub(" ", _GENERIC.sub(" ", q)))) - _NOT_NAMES  # "3 april" bukan nama
         named = {_name(r) for r in rows if words & set(_name(r).lower().split())}
         for day in dates:
             found = sorted((r for r in rows if r.get("date") == day and (not named or _name(r) in named)

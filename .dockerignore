@@ -9,3 +9,5 @@ logs
 *firebase-adminsdk*.json
 C400.pdf
 C500.pdf
+.git
+.pytest_cache

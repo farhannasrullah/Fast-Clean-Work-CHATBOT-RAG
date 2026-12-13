@@ -366,3 +366,57 @@ def test_week_is_fetched_in_parallel_and_in_order(monkeypatch):
     monkeypatch.setattr(attendance, "urlopen", fake)
     days = ["2026-11-23", "2026-11-24", "2026-11-25"]
     assert [r["date"] for r in attendance._from_api(days, "tok")] == days
+
+
+@pytest.mark.parametrize("question", [
+    "apakah anak saya hadir hari senin?", "anak saya hadir 3 des?", "absen anak saya senin lalu",
+    "absen anak saya jumat depan"])
+def test_unknown_day_is_asked_again_not_answered_with_today(question):
+    assert attendance.parse_dates(question, TODAY) is None
+
+
+def test_weekday_next_to_today_still_means_today():
+    assert attendance.parse_dates("hari ini kamis, siapa yang hadir?", TODAY) == ["2026-11-26"]
+
+
+def test_common_word_in_question_is_not_read_as_a_child_name(store):
+    store.collection("attendance_logs").document("x").set(row("1003", "Hari Santoso", status="TERLAMBAT"))
+    text = ask("siapa yang terlambat hari ini?", {"profile_id": "p-adm", "role": "admin", "rooms": []})
+    assert "Hari Santoso" in text and "Citra" in text
+
+
+def test_month_in_date_is_not_read_as_a_child_name(store):
+    for r in (row("1003", "April Lestari", day="2026-04-03"), row("1004", "Dodi", day="2026-04-03")):
+        store.collection("attendance_logs").document(r["child_id"]).set(r)
+    text = ask("siapa yang hadir tanggal 3 april?", {"profile_id": "p-adm", "role": "admin", "rooms": []})
+    assert "April Lestari" in text and "Dodi" in text
+
+
+
+@pytest.mark.parametrize("question, shown, hidden", [
+    ("apakah Putri hadir hari ini?", ["Putri Amelia"], ["Hari Santoso", "Citra"]),
+    ("apakah Hari hadir hari ini?", ["Hari Santoso"], ["Putri Amelia", "Citra"]),
+    ("daftar putra putri yang hadir hari ini", ["Putri Amelia", "Hari Santoso", "Citra"], []),
+    ("kehadiran per hari, hari ini", ["Putri Amelia", "Hari Santoso", "Citra"], [])])
+def test_teacher_can_still_ask_about_one_child_by_name(store, question, shown, hidden):
+    for r in (row("1003", "Putri Amelia"), row("1004", "Hari Santoso")):
+        store.collection("attendance_logs").document(r["child_id"]).set(r)
+    text = ask(question, {"profile_id": "p-adm", "role": "admin", "rooms": []})
+    assert all(n in text for n in shown) and not any(n in text for n in hidden)
+
+
+def test_record_cleared_by_teacher_is_not_reported_as_attended(store):
+    """Backend mengosongkan (bukan menghapus): MENUNGGU tanpa jam masuk = "Belum Tercatat"."""
+    doc = store.collection("attendance_logs").document(f"{TODAY.isoformat()}_1001")
+    doc.set(row("1001", "Budi Santoso", status="MENUNGGU", jam=None))
+    text = ask("siapa yang hadir hari ini?", {"profile_id": "p-adm", "role": "admin", "rooms": []})
+    assert "Budi" not in text and "1 tercatat" in text and "Citra" in text
+
+
+def test_backend_clearing_a_face_record_wins_over_the_face_data(store, monkeypatch):
+    cleared = row("1001", "Budi Santoso", status="MENUNGGU", jam=None)
+    monkeypatch.setattr(attendance, "API_URL", "http://backend.test/logs")
+    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [cleared])
+    text = attendance.reply("siapa yang hadir hari ini?", {"profile_id": "p-adm", "role": "admin", "rooms": []},
+                            "token", today=TODAY)
+    assert "Budi" not in text and "Citra" in text

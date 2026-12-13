@@ -636,3 +636,36 @@ def test_successful_retry_cleans_the_url(sso):
     state = browser.get("/?token=palsu&state=x", follow_redirects=False).cookies["kb_sso_state"]
     r = browser.get(f"/?coba=1&token=tok-wali&state={state}", follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "http://testserver/"
+
+
+def test_failed_history_delete_is_not_reported_as_success(monkeypatch, db, sso):
+    def broken(name):
+        raise RuntimeError("Firestore mati")
+    monkeypatch.setattr(db, "collection", broken)
+    r = client.delete("/api/chat/history", headers={"Authorization": "Bearer tok-wali"})
+    assert r.status_code == 503
+
+
+def test_history_delete_without_firestore_is_not_an_error(monkeypatch, sso):
+    monkeypatch.setattr(fs, "enabled", lambda: False)
+    assert fs.delete_history("p-wali") == 0
+
+
+def test_document_time_is_shown_in_wib(monkeypatch, db, tmp_path):
+    import os
+
+    monkeypatch.setattr(security, "ADMIN_TOKEN", "rahasia-panjang")
+    monkeypatch.setattr(app_mod, "bot", SimpleNamespace(cfg=SimpleNamespace(docs_dir=tmp_path),
+                                                        store=SimpleNamespace(chunks=[], partial={})))
+    (tmp_path / "a.txt").write_text("x")
+    os.utime(tmp_path / "a.txt", (0, 0))                                 # 00:00 UTC = 07:00 WIB
+    app_mod._stats_cache.clear()
+    r = client.get("/api/docs", headers={"x-admin-token": "rahasia-panjang"})
+    assert r.json()["file_info"][0]["modified"] == "1970-01-01T07:00"
+
+
+def test_chat_scripts_are_served_locally_not_from_a_cdn():
+    page = client.get("/")
+    assert "cdn.jsdelivr.net" not in page.text + page.headers["content-security-policy"]
+    for name in ("marked.min.js", "purify.min.js"):
+        assert f"/static/{name}" in page.text and client.get(f"/static/{name}").status_code == 200

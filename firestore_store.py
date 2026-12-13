@@ -124,8 +124,10 @@ def chat_history(profile_id: str, limit: int = 200) -> list[dict]:
     return _safe("chat_history_failed", run, [])
 
 
-def delete_history(profile_id: str, conversation_id: str | None = None) -> int:
-    """Hapus riwayat milik profile_id (satu percakapan, atau semuanya). Return jumlah yang dihapus."""
+def delete_history(profile_id: str, conversation_id: str | None = None) -> int | None:
+    """Hapus riwayat milik profile_id (satu percakapan, atau semuanya). Return jumlah, None bila gagal."""
+    if not enabled():
+        return 0
     def run(db):
         q = db.collection(CHAT_LOGS).where(filter=FieldFilter("profile_id", "==", profile_id))
         if conversation_id:
@@ -135,7 +137,7 @@ def delete_history(profile_id: str, conversation_id: str | None = None) -> int:
             d.reference.delete()
             n += 1
         return n
-    return _safe("chat_delete_failed", run, 0)
+    return _safe("chat_delete_failed", run)
 
 
 def recent_chats(limit: int = 200) -> list[dict]:
