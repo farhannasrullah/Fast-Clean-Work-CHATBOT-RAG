@@ -1,4 +1,4 @@
-"""Presensi lewat chat: orang tua hanya anaknya, guru hanya kelasnya, publik tanpa data. Jalankan: pytest"""
+"""Presensi lewat chat: orang tua hanya anaknya, guru dan admin semua murid, publik tanpa data. Jalankan: pytest"""
 
 from datetime import date
 from types import SimpleNamespace
@@ -102,15 +102,16 @@ def test_parent_without_linked_child_sees_nothing(store):
     assert "belum terhubung" in text and "Budi" not in text
 
 
-def test_teacher_sees_only_children_in_own_class(store):
-    text = ask("siapa yang hadir hari ini?", TEACHER)
-    assert "Budi" in text and "Citra" not in text
+@pytest.mark.parametrize("teacher", [TEACHER, TEACHER_B, {**TEACHER, "rooms": []}])
+def test_teacher_sees_every_class(store, teacher):
+    text = ask("siapa yang hadir hari ini?", teacher)
+    assert "Budi" in text and "Citra" in text
 
 
 def test_teacher_late_list_and_name_filter(store):
     late = ask("siapa yang telat hari ini?", TEACHER_B)
     assert "Citra" in late and "Budi" not in late
-    one = ask("apakah Budi sudah absen hari ini?", TEACHER)
+    one = ask("apakah Budi sudah absen hari ini?", TEACHER_B)
     assert "Budi" in one and "Citra" not in one
 
 
@@ -208,18 +209,12 @@ def test_firestore_down_is_reported_as_incomplete(store, monkeypatch):
     assert "07:05" in text and "belum lengkap" in text
 
 
-def test_teacher_limited_to_own_class_when_only_backend_answers(store, monkeypatch):
+def test_teacher_is_warned_when_only_the_class_limited_backend_answers(store, monkeypatch):
     monkeypatch.setattr(attendance, "_from_firestore", _down)
     monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
-    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [
-        row("1001", "Budi Santoso"), row("1002", "Citra Dewi")])
+    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [row("1001", "Budi Santoso")])
     text = ask("siapa yang hadir hari ini?", TEACHER)
-    assert "Budi" in text and "Citra" not in text and "kelas yang Anda ampu" in text
-
-
-def test_teacher_without_class_scope_fails_closed(store):
-    text = ask("siapa yang hadir hari ini?", {**TEACHER, "rooms": []})
-    assert "Kelas Anda belum tersedia" in text and "Budi" not in text and "Citra" not in text
+    assert "Budi" in text and "kelas yang Anda ampu" in text
 
 
 def test_api_call_sends_user_token_and_reads_logs(monkeypatch):
