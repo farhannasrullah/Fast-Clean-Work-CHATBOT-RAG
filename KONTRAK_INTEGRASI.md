@@ -77,21 +77,21 @@ Web utama harus memeriksa bahwa `redirect` termasuk daftar alamat layanan AI seb
 - Tanpa token: ditolak 401, kecuali chatbot diisi `PUBLIC_CHAT=1`. Dalam mode itu semua pengguna web utama berbagi
   satu batas 15/menit (satu IP backend) dan tidak mendapat data presensi.
 
-## 5. Yang perlu dikerjakan di web utama (Putra)
+## 5. Status web utama (Putra)
 
-Status 29 November 2026. "Selesai, belum rilis" = ada di worktree `sso-ai-microservice`, belum di-commit/push.
+Diperiksa 13 Desember 2026: backend web utama (`main`, salinan lokal, data demo di memori) dijalankan bersama chatbot.
+Belum diperiksa di produksi.
 
-- [ ] `x-admin-token` pada `GET /api/docs`: selesai, belum rilis (produksi masih 401).
-- [ ] Token pengguna diteruskan ke `POST /api/chat`: selesai, belum rilis.
-- [ ] Login `redirect` + `state` (`POST /api/auth/sso/authorize`): selesai, belum rilis. Isi `AUTH_VERIFY_URL`
-  di layanan AI **setelah** ini **dan** penerusan token di atas rilis; kalau tidak, chat dari web utama dibalas 401.
-- [ ] Cek kesehatan chatbot: pakai `GET /api/health`, bukan `/api/docs` (tiap `/api/docs` bisa membaca Firestore).
+- [x] `x-admin-token`: unggah dan daftar dokumen dari web utama sampai ke chatbot, hapus juga.
+- [x] Token pengguna diteruskan ke `/api/chat`, `/api/chat/history` (baca dan hapus).
+- [x] Presensi lewat chat: wali hanya anaknya, admin semua, koreksi/pengosongan di web ikut terbaca.
+- [ ] Login `redirect` + `state` (`POST /api/auth/sso/authorize`): belum diuji ujung ke ujung.
+- [ ] Guru diminta bisa melihat semua kelas, tetapi `GET /api/attendance` membatasi guru ke kelasnya. Di chatbot,
+  kelas lain hanya terlihat dari Firestore presensi wajah; catatan manualnya tidak.
+- [ ] Daftar dokumen di web utama menampilkan ukuran 0 untuk dokumen chatbot (`file_info` di `/api/docs` belum dibaca).
 - [ ] Sediakan endpoint penerima profil dari presensi (`PROFILE_SYNC_URL`); `/api/profile/{id}` belum ada.
 - [ ] Bila akun guru mau disinkron: panggil `POST /api/guru/sync`.
 - [x] `room_id` kelas: `room-kelas-a`, `room-kelas-b` (sesuai data seed backend dan bawaan presensi).
-
-Belum didukung chatbot: field `no_docs` pada respons `/api/chat` yang dibaca backend (sinkron otomatis dokumen lokal
-tidak pernah terpicu).
 
 ## 6. Identitas presensi lintas layanan
 

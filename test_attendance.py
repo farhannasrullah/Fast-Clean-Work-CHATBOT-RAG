@@ -415,3 +415,12 @@ def test_backend_clearing_a_face_record_wins_over_the_face_data(store, monkeypat
     text = attendance.reply("siapa yang hadir hari ini?", {"profile_id": "p-adm", "role": "admin", "rooms": []},
                             "token", today=TODAY)
     assert "Budi" not in text and "Citra" in text
+
+
+def test_teacher_is_told_manual_records_of_other_classes_may_be_missing(store, monkeypatch):
+    """Backend hanya memberi guru data kelasnya, jadi koreksi manual kelas lain tidak ikut terbaca."""
+    monkeypatch.setattr(attendance, "API_URL", "http://backend.test/logs")
+    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [])
+    assert "kelas yang Anda ampu" in attendance.reply("siapa yang hadir hari ini?", TEACHER, "t", today=TODAY)
+    admin = {"profile_id": "p-adm", "role": "admin", "rooms": []}
+    assert "kelas yang Anda ampu" not in attendance.reply("siapa yang hadir hari ini?", admin, "t", today=TODAY)

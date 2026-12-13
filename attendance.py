@@ -242,6 +242,8 @@ def reply(question: str, user: dict | None, token: str, today: date | None = Non
             out.append("Daftar ini hanya berisi murid yang sudah tercatat; yang belum absen tidak muncul.")
         if role == "teacher" and not ok.get("firestore"):
             out.append("Sumber yang tersedia hanya menampilkan kelas yang Anda ampu.")
+        elif role == "teacher" and "backend" in ok:  # backend membatasi guru ke kelasnya
+            out.append("Catatan yang diinput manual di web sekolah hanya termasuk untuk kelas yang Anda ampu.")
     else:
         for day in dates:
             out.append(f"**{_day_label(day)}**")
