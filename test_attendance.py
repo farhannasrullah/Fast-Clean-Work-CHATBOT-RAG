@@ -209,12 +209,13 @@ def test_firestore_down_is_reported_as_incomplete(store, monkeypatch):
     assert "07:05" in text and "belum lengkap" in text
 
 
-def test_teacher_is_warned_when_only_the_class_limited_backend_answers(store, monkeypatch):
+def test_teacher_sees_every_class_from_the_backend_without_a_limit_notice(store, monkeypatch):
     monkeypatch.setattr(attendance, "_from_firestore", _down)
     monkeypatch.setattr(attendance, "API_URL", "http://backend.test/api/attendance")
-    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [row("1001", "Budi Santoso")])
+    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [
+        row("1001", "Budi Santoso"), row("1002", "Citra Dewi")])
     text = ask("siapa yang hadir hari ini?", TEACHER)
-    assert "Budi" in text and "kelas yang Anda ampu" in text
+    assert "Budi" in text and "Citra" in text and "kelas yang Anda ampu" not in text
 
 
 def test_api_call_sends_user_token_and_reads_logs(monkeypatch):
@@ -417,10 +418,29 @@ def test_backend_clearing_a_face_record_wins_over_the_face_data(store, monkeypat
     assert "Budi" not in text and "Citra" in text
 
 
-def test_teacher_is_told_manual_records_of_other_classes_may_be_missing(store, monkeypatch):
-    """Backend hanya memberi guru data kelasnya, jadi koreksi manual kelas lain tidak ikut terbaca."""
+# aturan yang sama dengan web utama: perubahan yang paling baru menang
+@pytest.mark.parametrize("web_time, web_extra, expected", [
+    ("2026-11-26T01:00:00.000Z", {}, "Budi Santoso: Izin"),                       # koreksi wajah lebih baru
+    ("2026-11-26T05:00:00.000Z", {}, "Budi Santoso: Hadir · masuk 07:05"),        # perubahan web lebih baru
+    ("2026-11-26T01:00:00.000Z", {"status": "MENUNGGU", "check_in_time": None, "snapshot_url": "manual-override"}, None)])
+def test_newest_change_wins_between_face_dashboard_and_web(store, monkeypatch, web_time, web_extra, expected):
+    store.collection("attendance_logs").document(f"{TODAY.isoformat()}_1001").set(
+        row("1001", "Budi Santoso", status="IZIN", is_manual_verified=True, timestamp="2026-11-26T10:00:00+07:00"))
+    web = {**row("1001", "Budi Santoso"), "timestamp": web_time, **web_extra}
     monkeypatch.setattr(attendance, "API_URL", "http://backend.test/logs")
-    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [])
-    assert "kelas yang Anda ampu" in attendance.reply("siapa yang hadir hari ini?", TEACHER, "t", today=TODAY)
-    admin = {"profile_id": "p-adm", "role": "admin", "rooms": []}
-    assert "kelas yang Anda ampu" not in attendance.reply("siapa yang hadir hari ini?", admin, "t", today=TODAY)
+    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [web])
+    text = attendance.reply("siapa yang hadir hari ini?", {"profile_id": "p", "role": "admin", "rooms": []},
+                            "t", today=TODAY)
+    lines = text.splitlines()
+    assert f"- {expected}" in lines if expected else "Budi" not in text
+
+
+def test_face_correction_without_a_time_keeps_the_time_recorded_on_the_web(store, monkeypatch):
+    store.collection("attendance_logs").document(f"{TODAY.isoformat()}_1001").set(
+        row("1001", "Budi Santoso", is_manual_verified=True, check_in_time=None, timestamp="2026-11-26T10:00:00+07:00"))
+    web = {**row("1001", "Budi Santoso", check_in_time="07:45"), "timestamp": "2026-11-26T01:00:00.000Z"}
+    monkeypatch.setattr(attendance, "API_URL", "http://backend.test/logs")
+    monkeypatch.setattr(attendance, "_from_api", lambda dates, token: [web])
+    text = attendance.reply("siapa yang hadir hari ini?", {"profile_id": "p", "role": "admin", "rooms": []},
+                            "t", today=TODAY)
+    assert "- Budi Santoso: Hadir · masuk 07:45" in text.splitlines()

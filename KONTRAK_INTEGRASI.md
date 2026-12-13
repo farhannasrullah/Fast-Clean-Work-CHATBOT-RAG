@@ -79,22 +79,24 @@ Web utama harus memeriksa bahwa `redirect` termasuk daftar alamat layanan AI seb
 
 ## 5. Status web utama (Putra)
 
-Diperiksa 13 Desember 2026: backend web utama (`main`, salinan lokal, data demo di memori) dijalankan bersama chatbot.
-Belum diperiksa di produksi.
+Diperiksa 13 Desember 2026: web utama, chatbot, dan presensi wajah dijalankan bersama (salinan lokal, data uji,
+Firestore tiruan). Belum diperiksa di produksi.
 
 - [x] `x-admin-token`: unggah dan daftar dokumen dari web utama sampai ke chatbot, hapus juga.
 - [x] Token pengguna diteruskan ke `/api/chat`, `/api/chat/history` (baca dan hapus).
-- [x] Presensi lewat chat: wali hanya anaknya, admin semua, koreksi/pengosongan di web ikut terbaca.
+- [x] Presensi lewat chat: wali hanya anaknya, guru dan admin semua kelas. Guru hanya bisa **mengubah** kelas yang diampu.
+- [x] Koreksi di web atau di dashboard wajah terbaca di ketiganya.
+- [x] Daftar dokumen di web utama menampilkan ukuran dan waktu dokumen chatbot (`file_info` di `/api/docs`).
 - [ ] Login `redirect` + `state` (`POST /api/auth/sso/authorize`): belum diuji ujung ke ujung.
-- [ ] Guru diminta bisa melihat semua kelas, tetapi `GET /api/attendance` membatasi guru ke kelasnya. Di chatbot,
-  kelas lain hanya terlihat dari Firestore presensi wajah; catatan manualnya tidak.
-- [ ] Daftar dokumen di web utama menampilkan ukuran 0 untuk dokumen chatbot (`file_info` di `/api/docs` belum dibaca).
-- [ ] Sediakan endpoint penerima profil dari presensi (`PROFILE_SYNC_URL`); `/api/profile/{id}` belum ada.
-- [ ] Bila akun guru mau disinkron: panggil `POST /api/guru/sync`.
+- [ ] Sinkron profil (`GET`/`PUT /api/profile`) dan akun guru (`POST /api/guru/sync`): belum diuji bersama.
 - [x] `room_id` kelas: `room-kelas-a`, `room-kelas-b` (sesuai data seed backend dan bawaan presensi).
 
 ## 6. Identitas presensi lintas layanan
 
-Presensi Wajah menulis attendance_logs.child_id memakai NIS. Web utama mencocokkan catatan presensi hanya dengan ID anak atau NIS yang unik, lalu mengembalikan child_id kanonis web beserta nis dan child_name. Wali dan guru difilter memakai ID anak atau room_id; nama hanya untuk tampilan, bukan pencocokan identitas.
+Bila catatan web utama dan Firestore presensi wajah berbeda, web utama yang dipakai, kecuali koreksi manual dari
+dashboard wajah yang `timestamp`-nya lebih baru (aturan yang sama dengan web utama). Catatan yang sengaja
+dikosongkan di web tidak dihidupkan lagi.
+
+Presensi Wajah menulis attendance_logs.child_id memakai NIS. Web utama mencocokkan catatan presensi hanya dengan ID anak atau NIS yang unik, lalu mengembalikan child_id kanonis web beserta nis dan child_name. Wali difilter memakai ID anak atau NIS (guru dan admin membaca semua kelas); nama hanya untuk tampilan, bukan pencocokan identitas.
 
 Chatbot sebaiknya memakai ATTENDANCE_API_URL ke endpoint GET /api/attendance agar token Bearer pengguna dan pembatasan akses web utama tetap berlaku. Cadangan Firestore chatbot juga harus memeriksa child_id atau nis. Ringkasan GET /api/data tidak boleh dipasangkan ke data anak lewat nama; panggilan server-ke-server dengan X-Pin valid menyertakan `present[].id` dari registri wajah, sedangkan respons SSO pengguna tetap tanpa NIS.

@@ -135,6 +135,23 @@ def _ids(row: dict) -> list[str]:
     return [str(v) for v in (row.get("nis"), row.get("child_id")) if v not in (None, "", "-")]
 
 
+def _time(value) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=WIB)
+
+
+def _face_correction_wins(face: dict, web: dict) -> bool:
+    """Sama dengan web utama: koreksi dashboard wajah yang lebih baru menang, kecuali web sengaja mengosongkan."""
+    if not face.get("is_manual_verified") or (web.get("status") == "MENUNGGU"
+                                              and web.get("snapshot_url") == "manual-override"):
+        return False
+    a, b = _time(face.get("timestamp")), _time(web.get("timestamp"))
+    return bool(a and b and a > b)
+
+
 def _gather(dates: list[str], token: str) -> tuple[list[dict], dict[str, bool]]:
     """Gabungan semua sumber (backend terakhir = menimpa) + status tiap sumber yang dicoba."""
     sources = {}
@@ -158,8 +175,16 @@ def _gather(dates: list[str], token: str) -> tuple[list[dict], dict[str, bool]]:
                 continue
             day = row.get("date")
             key = next(((day, i) for i in ids if (day, i) in merged), (day, ids[0]))
-            merged[key] = {**merged.get(key, {}), **{k: v for k, v in row.items()
-                           if v not in (None, "", "-") or (name == "backend" and k in ("check_in_time", "check_out_time") and v is None)}}
+            old = merged.get(key, {})
+            new = {k: v for k, v in row.items() if v not in (None, "", "-")
+                   or (name == "backend" and k in ("check_in_time", "check_out_time") and v is None)}
+            if name == "backend" and _face_correction_wins(old, row):
+                new.pop("status", None)
+                hadir = old.get("status") in ("HADIR", "TERLAMBAT")
+                for k in ("check_in_time", "check_out_time"):   # koreksi hadir tidak membawa jam: jam web dipakai
+                    if not hadir or new.get(k) is None:
+                        new.pop(k, None)
+            merged[key] = {**old, **new}
     # MENUNGGU tanpa jam masuk = dikosongkan guru di backend ("Belum Tercatat")
     return [r for r in merged.values() if r.get("status") != "MENUNGGU" or r.get("check_in_time")], ok
 
@@ -186,6 +211,8 @@ def _clock(value) -> str:
 
 def _line(name: str, row: dict) -> str:
     parts = [STATUS.get(row.get("status"), "Tercatat")]
+    if row.get("status") == "IZIN":  # jam pindaian lama tidak relevan untuk anak yang dicatat izin
+        return f"- {name}: {parts[0]}"
     if row.get("check_in_time"):
         parts.append(f"masuk {_clock(row['check_in_time'])}")
     if row.get("check_out_time"):
@@ -240,10 +267,6 @@ def reply(question: str, user: dict | None, token: str, today: date | None = Non
             out += [f"**{_day_label(day)}**: {len(found)} {label}", *(_line(_name(r), r) for r in found), ""]
         if re.search(r"\bbelum\b", q):
             out.append("Daftar ini hanya berisi murid yang sudah tercatat; yang belum absen tidak muncul.")
-        if role == "teacher" and not ok.get("firestore"):
-            out.append("Sumber yang tersedia hanya menampilkan kelas yang Anda ampu.")
-        elif role == "teacher" and "backend" in ok:  # backend membatasi guru ke kelasnya
-            out.append("Catatan yang diinput manual di web sekolah hanya termasuk untuk kelas yang Anda ampu.")
     else:
         for day in dates:
             out.append(f"**{_day_label(day)}**")
