@@ -68,9 +68,21 @@ svg { flex-shrink: 0; }
 .conv a { flex: 1; min-width: 0; padding: 8px 4px 8px 10px; font-size: 13.5px; color: var(--t2); text-decoration: none;
           white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conv.on a { color: var(--text); font-weight: 600; }
-.conv .del { width: 30px; height: 30px; opacity: 0; }
-.conv:hover .del, .conv.on .del, .conv .del:focus-visible { opacity: 1; }
-@media (hover: none) { .conv .del { opacity: .6; } }
+.conv .dots { width: 32px; height: 32px; opacity: 0; flex-shrink: 0; }
+.conv:hover .dots, .conv.on .dots, .conv .dots:focus-visible, .conv .dots[aria-expanded="true"] { opacity: 1; }
+@media (hover: none) { .conv .dots { opacity: .7; width: 44px; height: 44px; } }
+.convs .menu { position: fixed; bottom: auto; min-width: 170px; }  /* fixed: tidak terpotong area gulir */
+.mi.danger { color: var(--red); }
+button.grp { display: flex; align-items: center; justify-content: space-between; width: 100%; border: none; background: transparent; cursor: pointer; text-align: left; min-height: 36px; padding-top: 10px; }
+button.grp svg { transition: transform .15s; }
+button.grp[aria-expanded="false"] svg { transform: rotate(-90deg); }
+#confirm { margin: auto; width: min(340px, calc(100vw - 32px)); padding: 22px; border: 1px solid var(--b); border-radius: 20px; background: var(--panel); color: var(--text); box-shadow: var(--shadow); }
+#confirm::backdrop { background: rgba(17,24,39,.5); }
+#confirm h2 { font-size: 17px; font-weight: 700; color: var(--heading); margin: 0 0 6px; }
+#confirm p { font-size: 14px; color: var(--t2); margin: 0 0 18px; overflow-wrap: anywhere; }
+#confirm div { display: flex; gap: 8px; }
+#confirm button { flex: 1; min-height: 44px; border-radius: 10px; border: 1px solid var(--b2); background: transparent; color: var(--text); font: inherit; font-size: 14px; font-weight: 700; cursor: pointer; }
+#confirm button[value="ya"] { background: var(--red); border-color: var(--red); color: var(--panel); }
 .empty-convs { font-size: 12.5px; color: var(--t3); padding: 14px 10px; line-height: 1.6; }
 .side-foot { border-top: 1px solid var(--b); padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); }
 .sbtn { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: none; background: transparent; border-radius: 9px;
@@ -335,6 +347,13 @@ details.srcs[open] summary { background: var(--hover); }
 </div>
 
 <div id="toast" role="status" aria-live="polite"></div>
+<dialog id="confirm" aria-labelledby="confirmTitle">
+  <form method="dialog">
+    <h2 id="confirmTitle">Hapus percakapan?</h2>
+    <p id="confirmText"></p>
+    <div><button value="batal" autofocus>Batal</button><button value="ya">Hapus</button></div>
+  </form>
+</dialog>
 <input type="file" id="file" hidden multiple accept=".txt,.md,.pdf,.docx,.xlsx,.pptx,.csv,.jpg,.jpeg,.png,.webp">
 
 <script>
@@ -358,6 +377,8 @@ const ICON = {
   down: svg('<path d="M17 14V3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1z"/><path d="M17 14l-4 8a3 3 0 0 1-3-3v-4H4.5a2 2 0 0 1-2-2.3l1.3-8A2 2 0 0 1 5.8 3H17"/>'),
   doc: svg('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>', 14),
   more: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>',
+  pin: svg('<path d="M12 17v5"/><path d="M9 3h6l-1 7 3 3v2H7v-2l3-3z"/>', 15),
+  chevron: svg('<path d="m6 9 6 6 6-6"/>', 14),
   trash: svg('<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>', 15),
   retry: svg('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>', 15),
   cap: svg('<path d="M22 10v6"/><path d="M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/>', 16, 1.9),
@@ -710,40 +731,84 @@ function showError(B, msg, retry) {
 }
 
 // ---------- daftar percakapan ----------
-function groupLabel(ts) {
-  const now = new Date(), day = 864e5;
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  if (ts >= start) return 'Hari ini';
-  if (ts >= start - day) return 'Kemarin';
-  if (ts >= start - 6 * day) return '7 hari terakhir';
-  if (ts >= start - 29 * day) return '30 hari terakhir';
-  return 'Lebih lama';
+function groupLabel(t) {
+  const day = (d) => new Date(d).setHours(0, 0, 0, 0);
+  const diff = Math.round((day(Date.now()) - day(t)) / 864e5);
+  if (diff <= 0) return 'Hari ini';
+  if (diff === 1) return 'Kemarin';
+  return new Date(t).toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'short' });
+}
+// sematan disimpan di perangkat ini saja (riwayat di server tetap terhapus setelah 5 hari)
+let pins = [];
+const closedGroups = new Set();
+try { pins = JSON.parse(localStorage.getItem('kb-pin') || '[]'); } catch (e) {}
+function togglePin(id) {
+  pins = pins.includes(id) ? pins.filter((x) => x !== id) : pins.concat(id);
+  try { localStorage.setItem('kb-pin', JSON.stringify(pins)); } catch (e) {}
+  renderList();
+}
+function confirmDelete(title) {
+  const box = $('#confirm');
+  $('#confirmText').textContent = '\u201c' + title + '\u201d akan dihapus permanen.';
+  box.returnValue = '';
+  box.showModal();
+  return new Promise((resolve) => box.addEventListener('close', () => resolve(box.returnValue === 'ya'), { once: true }));
+}
+async function deleteConv(c) {
+  if (busy && cur && cur.id === c.id) return toast('Tunggu jawaban selesai dulu.');
+  if (!await confirmDelete(c.title || 'Percakapan')) return;
+  convs = convs.filter((x) => x.id !== c.id); saveConvs();  // hilang seketika, dikembalikan bila server gagal
+  if (cur && cur.id === c.id) newChat(); else renderList();
+  const restore = () => { convs = convs.concat(c).sort((a, b) => b.updated - a.updated); saveConvs(); renderList(); };
+  try {
+    const r = await fetch('/api/chat/history?conversation_id=' + encodeURIComponent(c.id), { method: 'DELETE' });
+    if (!r.ok) { restore(); if (toLogin(r, await r.json().catch(() => null))) return; toast('Gagal menghapus. Coba lagi sebentar.'); }
+  } catch (e) { restore(); toast('Gagal menghapus. Coba lagi sebentar.'); }
+}
+function convRow(c) {
+  const row = el('div', 'conv' + (cur && cur.id === c.id ? ' on' : ''));
+  const a = el('a'); a.href = '#'; a.textContent = c.title || 'Percakapan';
+  a.onclick = (e) => { e.preventDefault(); if (!busy) openConv(c.id); };
+  const wrap = el('div', 'more'), menu = el('div', 'menu');
+  const btn = el('button', 'ib dots', ICON.more); btn.type = 'button'; btn.title = 'Opsi'; btn.setAttribute('aria-label', 'Opsi percakapan');
+  bindMenu(wrap, btn, menu);
+  const item = (cls, icon, label, run) => {
+    const b = el('button', cls, icon + '<span></span>'); b.type = 'button'; b.setAttribute('role', 'menuitem');
+    $('span', b).textContent = label;
+    b.onclick = () => { closeMenu(); run(); };
+    menu.appendChild(b);
+  };
+  item('mi', ICON.pin, pins.includes(c.id) ? 'Lepas sematan' : 'Sematkan', () => togglePin(c.id));
+  item('mi danger', ICON.trash, 'Hapus', () => deleteConv(c));
+  btn.addEventListener('click', () => {
+    if (menu.hidden) return;
+    const r = btn.getBoundingClientRect();
+    menu.style.left = Math.max(8, r.right - menu.offsetWidth) + 'px';
+    menu.style.top = (r.bottom + menu.offsetHeight + 8 > innerHeight ? r.top - menu.offsetHeight - 4 : r.bottom + 4) + 'px';
+  });
+  wrap.append(btn, menu); row.append(a, wrap);
+  return row;
 }
 function renderList() {
-  const nav = $('#convList'); nav.innerHTML = '';
+  const nav = $('#convList');
+  if (opened && nav.contains(opened.wrap)) closeMenu();
+  nav.innerHTML = '';
   if (!convs.length) { nav.appendChild(el('div', 'empty-convs', 'Belum ada percakapan.<br>Riwayat tersimpan 5 hari lalu terhapus otomatis.')); return; }
-  let last = '';
-  convs.forEach((c) => {
-    const g = groupLabel(c.updated || 0);
-    if (g !== last) { const h = el('div', 'grp'); h.textContent = g; nav.appendChild(h); last = g; }
-    const row = el('div', 'conv' + (cur && cur.id === c.id ? ' on' : ''));
-    const a = el('a'); a.href = '#'; a.textContent = c.title || 'Percakapan';
-    a.onclick = (e) => { e.preventDefault(); if (!busy) openConv(c.id); };
-    const del = el('button', 'ib del', ICON.trash); del.type = 'button'; del.title = 'Hapus'; del.setAttribute('aria-label', 'Hapus percakapan');
-    del.onclick = async () => {
-      if (busy && cur && cur.id === c.id) return;
-      if (!confirm('Hapus percakapan ini?')) return;
-      convs = convs.filter((x) => x.id !== c.id); saveConvs();  // hilang seketika, dikembalikan bila server gagal
-      if (cur && cur.id === c.id) newChat(); else renderList();
-      const restore = () => { convs = convs.concat(c).sort((a, b) => b.updated - a.updated); saveConvs(); renderList(); };
-      try {
-        const r = await fetch('/api/chat/history?conversation_id=' + encodeURIComponent(c.id), { method: 'DELETE' });
-        if (!r.ok) { restore(); if (toLogin(r, await r.json().catch(() => null))) return; toast('Gagal menghapus. Coba lagi sebentar.'); }
-      } catch (e) { restore(); toast('Gagal menghapus. Coba lagi sebentar.'); }
-    };
-    row.append(a, del); nav.appendChild(row);
+  const groups = new Map();
+  const add = (label, c) => { if (!groups.has(label)) groups.set(label, []); groups.get(label).push(c); };
+  convs.filter((c) => pins.includes(c.id)).forEach((c) => add('Disematkan', c));
+  convs.filter((c) => !pins.includes(c.id)).forEach((c) => add(groupLabel(c.updated || 0), c));
+  groups.forEach((list, label) => {
+    const head = el('button', 'grp', '<span></span>' + ICON.chevron); head.type = 'button';
+    $('span', head).textContent = label;
+    const body = el('div');
+    const show = () => { body.hidden = closedGroups.has(label); head.setAttribute('aria-expanded', String(!body.hidden)); };
+    head.onclick = () => { if (!closedGroups.delete(label)) closedGroups.add(label); closeMenu(); show(); };
+    list.forEach((c) => body.appendChild(convRow(c)));
+    show(); nav.append(head, body);
   });
 }
+$('#convList').addEventListener('scroll', () => closeMenu(), { passive: true });
 function touchConv(conv = cur) {
   if (!conv) return;
   conv.updated = Date.now();
