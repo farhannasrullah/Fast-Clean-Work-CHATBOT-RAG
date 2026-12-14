@@ -37,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from html import escape
 from pathlib import Path
 from typing import Annotated, Literal, Union
 from urllib.parse import urljoin
@@ -1563,14 +1564,29 @@ def static_file(name: str):
                         headers={"Cache-Control": "public, max-age=86400"})
 
 
+def _web_links() -> tuple[str, str]:
+    """(beranda, halaman login) web sekolah; kosong bila MAIN_WEB_LOGIN_URL belum diisi."""
+    login = security.MAIN_WEB_LOGIN_URL
+    return (urljoin(login, "/"), login) if login else ("", "")
+
+
+def _message_page(title: str, text: str, actions: list[tuple[str, str]], note: str = "", status: int = 200):
+    """Halaman pesan (keluar, gagal masuk, ditolak). text/note boleh HTML milik kita; data pengguna di-escape pemanggil."""
+    links = "".join(f'<a class="{cls}" href="{escape(href)}">{escape(label)}</a>'
+                    for cls, (label, href) in zip(("btn", "alt", "link"), [a for a in actions if a[1]]))
+    page = (MESSAGE_PAGE.replace("__TITLE__", title).replace("__TEXT__", text).replace("__ACTIONS__", links)
+            .replace("__NOTE__", f'<p class="note">{note}</p>' if note else ""))
+    return HTMLResponse(page, status_code=status)
+
+
 def _to_login(request: Request, retry: bool = False):
     """Redirect ke web utama dengan state acak (disimpan di cookie 10 menit).
     retry: tandai alamat kembali dengan coba=1, supaya kegagalan kedua berhenti di pesan (tidak berputar terus)."""
     state = uuid.uuid4().hex
-    back = request.url.remove_query_params(["token", "state", "coba"])
+    back = request.url.remove_query_params(["token", "state", "coba", "lagi"])
     target = login_url(str(back.include_query_params(coba=1) if retry else back), state)
     if not target:
-        return HTMLResponse("Sesi tidak valid.", status_code=401)
+        return _message_page("Sesi tidak valid", "Silakan masuk lagi lewat web sekolah.", [], status=401)
     resp = RedirectResponse(target, status_code=303)
     resp.set_cookie(STATE_COOKIE, state, httponly=True, samesite="lax", max_age=600,
                     secure=request.url.scheme == "https")
@@ -1582,19 +1598,33 @@ def _page_guard(request: Request, token: str, state: str, admin: bool = False):
     state wajib sama dengan cookie: link berisi token milik orang lain (login CSRF) ditolak."""
     if not AUTH_VERIFY_URL:
         return None
+    if not token and "lagi" in request.query_params:  # pengguna sendiri memilih akun yang sama lagi
+        resp = _to_login(request)
+        resp.delete_cookie(security.LOGOUT_COOKIE)
+        return resp
     if token:
         expected = request.cookies.get(STATE_COOKIE, "")
-        if not (expected and secrets.compare_digest(state.encode(), expected.encode())) or verify_token(token) is None:
+        ok = bool(expected and secrets.compare_digest(state.encode(), expected.encode()))
+        user = verify_token(token) if ok else None
+        if user is None:
             if "coba" not in request.query_params:
                 return _to_login(request, retry=True)
-            return HTMLResponse(
-                '<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-                '<title>Gagal masuk</title><body style="font-family:system-ui,sans-serif;max-width:26rem;margin:20vh auto;padding:0 1rem">'
-                '<h1>Gagal masuk</h1><p>Pastikan akun Anda sudah diverifikasi admin sekolah dan cookie browser aktif.</p>'
-                f'<p><a href="{request.url.path}?masuk=1">Coba lagi</a></p>', status_code=401)
+            return _message_page("Gagal masuk", "Pastikan akun Anda sudah diverifikasi admin sekolah dan cookie browser aktif.",
+                                 [("Coba lagi", f"{request.url.path}?masuk=1"), ("Beranda sekolah", _web_links()[0])], status=401)
+        mark = security.session_mark(token)[0]
+        if mark and mark == request.cookies.get(security.LOGOUT_COOKIE):  # baru saja keluar: jangan masuk otomatis
+            name = user.get("name") or "akun sebelumnya"
+            resp = _message_page(
+                "Anda sudah keluar", f"Web sekolah masih masuk sebagai <b>{escape(name)}</b>, jadi Anda tidak kami masukkan otomatis.",
+                [("Ganti akun di web sekolah", _web_links()[1]), ("Sudah ganti akun? Masuk", request.url.path + "?masuk=1"),
+                 (f"Tetap pakai {name}", request.url.path + "?lagi=1")],
+                note="Untuk memakai akun lain, masuk dengan akun itu di web sekolah, lalu kembali ke sini.")
+            resp.delete_cookie(STATE_COOKIE)
+            return resp
         resp = RedirectResponse(str(request.url.remove_query_params(["token", "state", "coba"])), status_code=303)
         resp.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", secure=request.url.scheme == "https")
         resp.delete_cookie(STATE_COOKIE)
+        resp.delete_cookie(security.LOGOUT_COOKIE)
         return resp
     if not admin and is_anonymous(request) and "masuk" not in request.query_params:
         return None  # publik; /?masuk=1 memaksa login
@@ -1605,7 +1635,8 @@ def _page_guard(request: Request, token: str, state: str, admin: bool = False):
             raise
         return _to_login(request)
     if admin and user["role"] != "admin":
-        return HTMLResponse("Halaman ini hanya untuk admin.", status_code=403)
+        return _message_page("Khusus admin", "Halaman ini hanya bisa dibuka oleh admin sekolah.",
+                             [("Buka chatbot", "/"), ("Ganti akun di web sekolah", _web_links()[1])], status=403)
     return None
 
 
@@ -1649,14 +1680,23 @@ def logout(request: Request):
     """Akhiri sesi di chatbot dan di web utama, supaya bisa masuk lagi dengan akun lain."""
     if request.headers.get("sec-fetch-site") == "cross-site":
         raise HTTPException(status_code=403, detail="Permintaan keluar dari situs lain ditolak.")
-    ended = security.end_web_session(request_token(request))
-    # tanpa chat publik, "/" langsung ke web utama: tampilkan halaman keluar dulu
-    resp = (RedirectResponse("/", status_code=303) if security.PUBLIC_CHAT or not AUTH_VERIFY_URL else HTMLResponse(
-        '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<title>Sudah keluar</title><body style="font-family:system-ui,sans-serif;max-width:26rem;margin:20vh auto;padding:0 1rem">'
-        '<h1>Anda sudah keluar</h1><p><a href="/">Masuk lagi</a></p>'
-        + ('' if ended else '<p>Web sekolah tidak bisa dihubungi. Untuk memakai akun lain, keluar juga dari web sekolah.</p>')))
+    token = request_token(request)
+    ended = security.end_web_session(token)
+    mark, revocable = security.session_mark(token)
+    home_url, login_url = _web_links()
+    if security.PUBLIC_CHAT or not AUTH_VERIFY_URL:
+        resp = RedirectResponse("/", status_code=303)
+    elif ended and revocable:  # web ikut keluar: "Masuk lagi" akan menampilkan formulir login
+        resp = _message_page("Anda sudah keluar", f"Sesi Anda di {escape(BOT_NAME)} dan web sekolah sudah diakhiri.",
+                             [("Masuk lagi", "/"), ("Beranda sekolah", home_url)])
+    else:  # web versi lama atau tidak terjangkau: sesinya di browser masih hidup, katakan apa adanya
+        resp = _message_page("Anda sudah keluar", f"Sesi Anda di {escape(BOT_NAME)} sudah diakhiri.",
+                             [("Ganti akun di web sekolah", login_url), ("Masuk lagi", "/")],
+                             note="Untuk memakai akun lain, masuk dengan akun itu di web sekolah.")
     resp.delete_cookie(SESSION_COOKIE)
+    if mark:
+        resp.set_cookie(security.LOGOUT_COOKIE, mark, httponly=True, samesite="lax", max_age=30 * 86400,
+                        secure=request.url.scheme == "https")
     return resp
 
 
@@ -2011,6 +2051,7 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 HTML_PAGE = (WEB_DIR / "chat.html").read_text(encoding="utf-8")
 ADMIN_PAGE = (WEB_DIR / "admin.html").read_text(encoding="utf-8")
 FIX_PAGE = (WEB_DIR / "perbaiki.html").read_text(encoding="utf-8")
+MESSAGE_PAGE = (WEB_DIR / "pesan.html").read_text(encoding="utf-8")
 
 
 # ============================================================
