@@ -1,10 +1,12 @@
 """Test skenario C500 untuk sinkronisasi (SSO, data A2, chat_logs, feedback, rate limit, prompt guard).
 Firestore memakai FakeFirestore di memori; tidak ada penulisan ke Firebase sungguhan. Jalankan: pytest"""
 
+import contextlib
 import time
 from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 from google.cloud.firestore_v1 import ArrayUnion
@@ -410,7 +412,7 @@ def test_upload_sync_waits_for_index(monkeypatch, db, tmp_path, fails, code):
 def test_me_reports_logged_in_account_only_name_and_role(sso, monkeypatch):
     monkeypatch.setattr(security, "_fetch_session", lambda t: {**WALI, "name": "Ibu Sari"})
     r = client.get("/api/me", headers={"Authorization": "Bearer tok-wali"})
-    assert r.json() == {"sso": True, "user": {"name": "Ibu Sari", "role": "parent_tk_a"}}
+    assert r.json() == {"sso": True, "user": {"name": "Ibu Sari", "role": "parent_tk_a"}, "web": "http://web.test"}
 
 
 def test_me_guest_and_login_required_modes(sso, monkeypatch):
@@ -440,14 +442,34 @@ def test_logout_clears_session(sso, monkeypatch, public, code):
         assert 'href="/"' in r.text and "keluar" in r.text                                    # tidak langsung masuk lagi
 
 
+@pytest.mark.parametrize("status, ended", [(200, True), (401, True), (500, False)])
+def test_logout_ends_the_web_session_so_web_cannot_sign_back_in(sso, monkeypatch, status, ended):
+    calls = []
+
+    def fake_urlopen(req, timeout):
+        calls.append((req.get_method(), req.full_url, req.get_header("Authorization")))
+        if status != 200:
+            raise HTTPError(req.full_url, status, "x", {}, None)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(security, "urlopen", fake_urlopen)
+    monkeypatch.setattr(security, "PUBLIC_CHAT", False)
+    r = client.post("/logout", headers={"Cookie": "kb_session=tok-wali"}, follow_redirects=False)
+    assert calls == [("POST", "http://backend.test/api/auth/logout", "Bearer tok-wali")]
+    assert ("akun lain" in r.text and "web sekolah" in r.text) is not ended   # catatan hanya kalau web gagal dihubungi
+
+
 def test_logout_from_other_site_is_rejected():
     r = client.post("/logout", headers={"sec-fetch-site": "cross-site"}, follow_redirects=False)
     assert r.status_code == 403 and "set-cookie" not in r.headers
 
 
 def test_chat_page_has_account_panel():
+    assert 'action="/logout"' in TestClient(app_mod.app).get("/admin").text   # keluar di dasbor admin juga mengakhiri sesi
     page = TestClient(app_mod.app).get("/").text
     assert 'id="acct"' in page and 'action="/logout"' in page and "loadAccount()" in page
+    # Keluar ada di dalam menu akun yang tertutup, bukan tombol yang langsung terlihat
+    assert page.index('id="acctMenu" hidden') < page.index('action="/logout"') < page.index('id="acctBtn"')
 
 
 # ---------------- perbaikan audit ----------------

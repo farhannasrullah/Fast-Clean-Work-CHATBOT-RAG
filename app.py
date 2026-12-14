@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal, Union
+from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
 import anyio
@@ -1636,21 +1637,25 @@ def fix_page(request: Request, token: str = Query("", max_length=4096), state: s
 @app.get("/api/me", dependencies=[Depends(ip_burst)])
 def me(user: dict | None = Depends(chat_user)):
     """Untuk panel akun: hanya nama dan peran milik sesi ini. user null = tamu / mode lokal."""
-    return {"sso": bool(AUTH_VERIFY_URL),
+    body = {"sso": bool(AUTH_VERIFY_URL),
             "user": {"name": user.get("name", ""), "role": user["role"]} if user else None}
+    if user and security.MAIN_WEB_LOGIN_URL:  # untuk tautan profil & halaman sesuai peran di web utama
+        body["web"] = urljoin(security.MAIN_WEB_LOGIN_URL, "/").rstrip("/")
+    return body
 
 
 @app.post("/logout")
 def logout(request: Request):
-    """Hapus sesi di chatbot ini saja; sesi di web utama tidak ikut keluar."""
+    """Akhiri sesi di chatbot dan di web utama, supaya bisa masuk lagi dengan akun lain."""
     if request.headers.get("sec-fetch-site") == "cross-site":
         raise HTTPException(status_code=403, detail="Permintaan keluar dari situs lain ditolak.")
-    # tanpa chat publik, "/" langsung ke web utama dan bisa masuk lagi otomatis: tampilkan halaman keluar dulu
+    ended = security.end_web_session(request_token(request))
+    # tanpa chat publik, "/" langsung ke web utama: tampilkan halaman keluar dulu
     resp = (RedirectResponse("/", status_code=303) if security.PUBLIC_CHAT or not AUTH_VERIFY_URL else HTMLResponse(
         '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
         '<title>Sudah keluar</title><body style="font-family:system-ui,sans-serif;max-width:26rem;margin:20vh auto;padding:0 1rem">'
         '<h1>Anda sudah keluar</h1><p><a href="/">Masuk lagi</a></p>'
-        '<p>Untuk memakai akun lain, keluar juga dari web sekolah.</p>'))
+        + ('' if ended else '<p>Web sekolah tidak bisa dihubungi. Untuk memakai akun lain, keluar juga dari web sekolah.</p>')))
     resp.delete_cookie(SESSION_COOKIE)
     return resp
 
