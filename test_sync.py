@@ -728,3 +728,15 @@ def test_chat_scripts_are_served_locally_not_from_a_cdn():
     assert "cdn.jsdelivr.net" not in page.text + page.headers["content-security-policy"]
     for name in ("marked.min.js", "purify.min.js"):
         assert f"/static/{name}" in page.text and client.get(f"/static/{name}").status_code == 200
+
+
+def test_login_down_shows_a_page_to_browsers_and_json_to_scripts(sso, monkeypatch):
+    def down(token):
+        raise HTTPException(status_code=503, detail="Layanan login tidak bisa dihubungi. Coba lagi sebentar.")
+
+    monkeypatch.setattr(security, "_fetch_session", down)
+    r = TestClient(app_mod.app).get("/admin", headers={"Accept": "text/html", "Cookie": "kb_session=tok-baru"})
+    assert r.status_code == 503 and "text/html" in r.headers["content-type"]
+    assert "Coba lagi" in r.text and '"detail"' not in r.text
+    r = TestClient(app_mod.app).get("/api/me", headers={"Cookie": "kb_session=tok-baru"})
+    assert r.json()["detail"].startswith("Layanan login")   # panggilan skrip tetap JSON

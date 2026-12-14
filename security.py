@@ -66,7 +66,7 @@ def _fetch_session(token: str) -> dict | None:
     """GET AUTH_VERIFY_URL dengan Bearer token. None = token tidak valid/kedaluwarsa/dicabut/belum diverifikasi."""
     req = UrlRequest(AUTH_VERIFY_URL, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
     try:
-        with urlopen(req, timeout=5) as r:
+        with urlopen(req, timeout=15) as r:  # server web yang baru bangun bisa >5 detik
             body = json.loads(r.read().decode("utf-8"))
     except HTTPError as e:
         if e.code in (401, 403):

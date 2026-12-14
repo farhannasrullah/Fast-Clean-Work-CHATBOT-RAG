@@ -47,7 +47,9 @@ import anyio
 import numpy as np
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from groq import Groq
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
@@ -1577,6 +1579,22 @@ def _message_page(title: str, text: str, actions: list[tuple[str, str]], note: s
     page = (MESSAGE_PAGE.replace("__TITLE__", title).replace("__TEXT__", text).replace("__ACTIONS__", links)
             .replace("__NOTE__", f'<p class="note">{note}</p>' if note else ""))
     return HTMLResponse(page, status_code=status)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def error_page(request: Request, exc: StarletteHTTPException):
+    """Galat saat membuka halaman di browser jadi halaman pesan, bukan {"detail": ...}. Panggilan /api tetap JSON."""
+    wants_page = request.method == "GET" and "text/html" in request.headers.get("accept", "")
+    if not wants_page or request.url.path.startswith("/api/"):
+        return await http_exception_handler(request, exc)
+    home_url = _web_links()[0]
+    if exc.status_code == 404:
+        return _message_page("Halaman tidak ditemukan", "Alamat ini tidak ada.",
+                             [("Buka chatbot", "/"), ("Beranda sekolah", home_url)], status=404)
+    title = {503: "Login sedang bermasalah", 429: "Terlalu banyak permintaan"}.get(exc.status_code, "Tidak bisa dibuka")
+    detail = exc.detail.get("message", "") if isinstance(exc.detail, dict) else str(exc.detail)
+    return _message_page(title, escape(detail),
+                         [("Coba lagi", request.url.path + "?masuk=1"), ("Beranda sekolah", home_url)], status=exc.status_code)
 
 
 def _to_login(request: Request, retry: bool = False):
