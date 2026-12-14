@@ -745,7 +745,7 @@ def test_login_down_shows_a_page_to_browsers_and_json_to_scripts(sso, monkeypatc
 def test_app_can_be_installed():
     client = TestClient(app_mod.app)
     manifest = client.get("/manifest.webmanifest").json()
-    assert manifest["display"] == "standalone"
+    assert manifest["display"] == "standalone" and manifest["short_name"] == "Kak Bina"
     for name in app_mod.PWA_FILES:  # publik, tanpa login
         assert client.get("/" + name).status_code == 200, name
     page = client.get("/").text

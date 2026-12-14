@@ -28,8 +28,8 @@
     const how = installer ? 'Buka langsung dari layar utama, seperti aplikasi lain.'
       : ios ? 'Di Safari, tekan tombol Bagikan (kotak dengan panah ke atas), lalu pilih \u201cTambahkan ke Layar Utama\u201d.'
       : 'Buka menu browser (\u22ee), lalu pilih \u201cInstal aplikasi\u201d atau \u201cTambahkan ke layar utama\u201d.';
-    box.innerHTML = '<style>#pwa{width:min(360px,calc(100vw - 32px));padding:24px;border:1px solid var(--b,var(--line,#dbe0ea));border-radius:20px;background:var(--panel,#fff);color:var(--text,var(--ink,#1f2937));text-align:center;box-shadow:0 8px 30px rgba(45,30,77,.18);font:14px/1.55 "Plus Jakarta Sans",system-ui,sans-serif}'
-      + '#pwa::backdrop{background:rgba(17,24,39,.45)}#pwa img{width:64px;height:64px;border-radius:14px}#pwa h2{margin:12px 0 6px;font-size:18px;color:var(--heading,#2d1e4d)}#pwa p{margin:0 0 16px}'
+    box.innerHTML = '<style>#pwa{margin:auto;width:min(360px,calc(100vw - 32px));padding:24px;border:1px solid var(--b,var(--line,#dbe0ea));border-radius:20px;background:var(--panel,#fff);color:var(--text,var(--ink,#1f2937));text-align:center;box-shadow:0 8px 30px rgba(45,30,77,.18);font:14px/1.55 "Plus Jakarta Sans",system-ui,sans-serif}'
+      + '#pwa::backdrop{background:rgba(17,24,39,.45)}#pwa img{width:64px;height:64px;border-radius:14px}#pwa h2{margin:12px 0 6px;font-size:18px;font-weight:700;color:var(--heading,#2d1e4d)}#pwa p{margin:0 0 16px}'
       + '#pwa button{display:block;width:100%;min-height:44px;margin-top:8px;border-radius:10px;border:0;font:inherit;font-weight:700;cursor:pointer}'
       + '#pwaYes{background:#6d44b8;color:#fff}#pwaNo{background:transparent;color:inherit}</style>'
       + '<img src="/ikon-192.png" alt=""><h2 id="pwaTitle"></h2><p></p>'
