@@ -31,7 +31,7 @@ from datetime import datetime
 from http.client import HTTPException as HttpProtocolError
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 from urllib.request import Request as UrlRequest, urlopen
 
 from dotenv import load_dotenv
@@ -100,6 +100,24 @@ def _fetch_session(token: str) -> dict | None:
             "rooms": sorted(rooms),
             "children": [{"ids": ids, "name": c.get("child_name", "")} for c in data.get("children") or []
                          if (ids := [str(c[k]) for k in ("child_id", "nis") if c.get(k)])]}
+
+
+def end_web_session(token: str) -> bool:
+    """Keluar di web utama juga; tanpa ini halaman login web langsung memasukkan akun yang sama lagi.
+    False = web tidak bisa dihubungi, sesi di sana mungkin masih hidup."""
+    with _auth_lock:
+        _auth_cache.pop(token, None)
+    if not (AUTH_VERIFY_URL and token):
+        return True
+    req = UrlRequest(urljoin(AUTH_VERIFY_URL, "logout"), data=b"", method="POST",
+                     headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urlopen(req, timeout=5):
+            return True
+    except HTTPError as e:
+        return e.code == 401  # token sudah tidak berlaku
+    except (OSError, HttpProtocolError):
+        return False
 
 
 def verify_token(token: str) -> dict | None:

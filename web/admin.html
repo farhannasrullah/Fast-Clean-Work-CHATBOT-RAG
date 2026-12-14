@@ -37,6 +37,7 @@ th { font-size:11.5px; color:var(--t3); } td.n { text-align:right; font-variant-
 a.btn { display:inline-flex; align-items:center; min-height:40px; font-size:13px; font-weight:600; padding:7px 14px; border-radius:8px; border:1px solid var(--a); color:var(--a); background:#fff; text-decoration:none; }
 th { background:#f3effb; }
 .empty { color:var(--t3); font-size:13px; padding:6px 0; }
+#tech summary { cursor:pointer; font-size:14px; font-weight:700; min-height:32px; } #tech h2 { margin-top:16px; }
 .err { color:var(--red); } .ok { color:var(--green); }
 /* menu titik tiga (popover bawaan browser: Esc dan ketuk di luar menutup) */
 .kb { min-width:40px; min-height:40px; font-size:18px; line-height:1; }
@@ -53,7 +54,7 @@ th { background:#f3effb; }
     <div><select id="days"><option value="1">24 jam</option><option value="7" selected>7 hari</option><option value="30">30 hari</option><option value="90">90 hari</option></select>
     <a class="btn" href="/admin/perbaiki">Perbaiki jawaban</a>
     <button type="button" class="kb" popovertarget="pageMenu" aria-label="Menu lainnya">&#8942;</button>
-    <div popover id="pageMenu" class="menu"><button id="reload">Muat ulang</button><button id="logout">Keluar</button></div></div>
+    <div popover id="pageMenu" class="menu"><button id="reload">Muat ulang</button><form method="post" action="/logout"><button id="logout">Keluar</button></form></div></div>
   </header>
   <div id="msg" class="empty">Memuat…</div>
   <div id="content" hidden>
@@ -78,11 +79,11 @@ th { background:#f3effb; }
       <div class="card"><h2>Dialihkan ke admin</h2><p class="hint">Pertanyaan yang belum bisa dijawab dari dokumen: lengkapi dokumennya.</p><table id="esc"></table></div>
       <div class="card"><h2>Pertanyaan terpopuler</h2><p class="hint">Kandidat FAQ dan pertanyaan cepat di halaman chat.</p><table id="top"></table></div>
     </div>
-    <div class="card" style="margin-bottom:14px"><h2>Model &amp; kuota Groq</h2><p class="hint">Kuota dihitung server ini sejak dinyalakan (jendela 1 menit / 24 jam). Groq tetap penentu akhir.</p><div style="overflow-x:auto"><table id="quota"></table></div></div>
-    <div class="two">
-      <div class="card"><h2>Umpan balik "Kurang tepat"</h2><table id="fb"></table></div>
-      <div class="card"><h2>Kesehatan sistem</h2><table id="sys"></table></div>
-    </div>
+    <div class="card" style="margin-bottom:14px"><h2>Umpan balik "Kurang tepat"</h2><table id="fb"></table></div>
+    <details class="card" id="tech"><summary>Detail teknis (untuk pengelola server)</summary>
+      <h2>Model &amp; kuota Groq</h2><p class="hint">Kuota dihitung server ini sejak dinyalakan (jendela 1 menit / 24 jam). Groq tetap penentu akhir.</p><div style="overflow-x:auto"><table id="quota"></table></div>
+      <h2>Kesehatan sistem</h2><table id="sys"></table>
+    </details>
   </div>
 </div>
 <dialog id="editor" aria-labelledby="edName" style="width:min(820px,94vw);border:1px solid var(--b);border-radius:14px;padding:16px">
@@ -92,7 +93,7 @@ th { background:#f3effb; }
 </dialog>
 <script>
 const $ = (s) => document.querySelector(s);
-const KIND = { chat: 'Dijawab dari dokumen', cache_hit: 'Dari cache', smalltalk: 'Sapaan', out_of_scope: 'Di luar lingkup (ditolak)',
+const KIND = { chat: 'Dijawab dari dokumen', cache_hit: 'Dari jawaban tersimpan', smalltalk: 'Sapaan', out_of_scope: 'Di luar lingkup (ditolak)',
                web: 'Pencarian web', fresh_refused: 'Fakta terkini (ditolak)', chat_error: 'Error', empty_answer: 'Jawaban kosong' };
 const REASON = { tidak_ada_di_dokumen: 'Tidak ada di dokumen', topik_penting_tanpa_rujukan: 'Topik penting tanpa rujukan',
                  angka_tidak_ada_di_konteks: 'Angka tidak ada di dokumen' };
@@ -156,22 +157,23 @@ async function load() {
   const bar = (u, lim) => lim ? '<span style="display:inline-block;width:60px;height:6px;border-radius:3px;background:var(--b);vertical-align:middle;margin-right:6px"><i style="display:block;height:100%;border-radius:3px;width:' +
     Math.min(100, u / lim * 100) + '%;background:' + (u / lim > .8 ? 'var(--red)' : 'var(--a)') + '"></i></span>' + u + ' / ' + lim.toLocaleString('id') : u + ' <small style="color:var(--t3)">(tanpa limit lokal)</small>';
   const role = (m) => m === d.chains.answer[0] ? 'Jawaban utama' : d.chains.answer.includes(m) ? 'Cadangan jawaban' :
-    d.chains.rewrite.includes(m) ? 'Tulis ulang' : m === d.chains.guard ? 'Penjaga prompt (' + d.chains.guard_mode + ')' :
-    m === d.chains.safeguard ? 'Hakim kedua' : 'Tidak dipakai';
+    d.chains.rewrite.includes(m) ? 'Tulis ulang' : m === d.chains.guard ? 'Penyaring pertanyaan (' + d.chains.guard_mode + ')' :
+    m === d.chains.safeguard ? 'Pemeriksa kedua' : 'Tidak dipakai';
   rows($('#quota'), ['<tr><th>Model</th><th>Peran</th><th>Jawaban (' + d.days + ' hari)</th><th>Request / menit</th><th>Request / hari</th><th>Token / menit</th><th>Status</th></tr>'].concat(
     d.quota.map((q) => '<tr><td><code style="font-size:12px">' + esc(q.model) + '</code></td><td>' + role(q.model) + '</td><td class="n">' + (d.by_model[q.model] || 0) +
       '</td><td>' + bar(q.req_min, q.rpm) + '</td><td>' + bar(q.req_day, q.rpd) + '</td><td>' + bar(q.tok_min, q.tpm) + '</td><td>' +
       (q.cooldown_s ? '<span class="err">jeda ' + q.cooldown_s + ' dtk</span>' : '<span class="ok">siap</span>') + '</td></tr>')), '');
   const errs = Object.entries(d.errors).map(([k, n]) => k + ': ' + n).join(', ');
+  if (d.index.state === 'error') $('#tech').open = true;
   rows($('#sys'), [
-    ['Status index', d.index.state === 'error' ? '<span class="err">error: ' + esc(d.index.message) + '</span>' : '<span class="ok">' + esc(d.index.state) + '</span>'],
-    ['Waktu ke token pertama (p50)', ms(d.latency_ms.ttft_p50)],
-    ['Pencarian web (p50)', ms(d.latency_ms.web_p50)],
+    ['Status dokumen', d.index.state === 'error' ? '<span class="err">bermasalah: ' + esc(d.index.message) + '</span>' : d.index.state === 'indexing' ? 'sedang mengindeks' : '<span class="ok">siap</span>'],
+    ['Jawaban mulai muncul (rata-rata)', ms(d.latency_ms.ttft_p50)],
+    ['Lama pencarian web (rata-rata)', ms(d.latency_ms.web_p50)],
     ['Jawaban tanpa rujukan dokumen', pct(d.no_citation_rate)],
     ['Alasan dialihkan', Object.entries(d.escalation_reasons).map(([k, n]) => esc(REASON[k] || k) + ': ' + n).join('<br>') || '–'],
-    ['Token Groq (input / output)', d.tokens.prompt.toLocaleString('id') + ' / ' + d.tokens.completion.toLocaleString('id')],
+    ['Token Groq (masuk / keluar)', d.tokens.prompt.toLocaleString('id') + ' / ' + d.tokens.completion.toLocaleString('id')],
     ['Pindah ke model cadangan', Object.entries(d.fallbacks).map(([k, n]) => esc(k) + ': ' + n).join('<br>') || '–'],
-    ['Penjaga prompt', (d.guard.checked || 0) + ' diperiksa, ' + (d.guard.flagged || 0) + ' terdeteksi (' + esc(d.chains.guard_mode) + ')'],
+    ['Penyaring pertanyaan berbahaya', (d.guard.checked || 0) + ' diperiksa, ' + (d.guard.flagged || 0) + ' terdeteksi (' + esc(d.chains.guard_mode) + ')'],
     ['Error', errs ? '<span class="err">' + esc(errs) + '</span>' : '<span class="ok">tidak ada</span>'],
   ].map(([k, v]) => '<tr><td>' + k + '</td><td>' + v + '</td></tr>'), '');
 }
@@ -186,7 +188,7 @@ async function loadDocs() {
   const r = await fetch('/api/docs?limit=1', { headers: authHeaders(), cache: 'no-store' });
   if (!r.ok) { $('#docState').textContent = '(gagal memuat: HTTP ' + r.status + ')'; return null; }
   const d = await r.json();
-  $('#docState').textContent = '· ' + (d.state === 'indexing' ? 'sedang mengindeks…' : d.state === 'error' ? 'bermasalah, lihat Status index (Muat ulang)' : d.files.length + ' file');
+  $('#docState').textContent = '· ' + (d.state === 'indexing' ? 'sedang mengindeks…' : d.state === 'error' ? 'bermasalah, lihat Detail teknis (Muat ulang)' : d.files.length + ' file');
   rows($('#docs'), d.file_info.map((f) => '<tr><td>' + esc(f.name) + (d.unreadable.includes(f.name) ? ' <small class="err">tidak terbaca</small>' : '') + (d.partial[f.name] ? ' <small class="err">' + d.partial[f.name] + ' halaman tidak dibaca</small>' : '') + '</td><td class="n" style="width:80px">' + size(f.size) +
     '</td><td style="width:130px"><small>' + esc(f.modified.replace('T', ' ')) + '</small></td>' +
     '<td style="text-align:right;white-space:nowrap"><button data-dl="' + esc(f.name) + '">Unduh</button> ' +
@@ -270,7 +272,7 @@ $('#docs').onclick = async (e) => {
 };
 
 $('#reload').onclick = load; $('#days').onchange = load;
-$('#logout').onclick = () => { try { sessionStorage.removeItem('tk-admin'); } catch (e) {} location.reload(); };
+$('#logout').onclick = () => { try { sessionStorage.removeItem('tk-admin'); } catch (e) {} };  // formulirnya mengakhiri sesi di server
 load().catch(() => { $('#msg').textContent = 'Server tidak bisa dihubungi.'; });
 </script>
 </body>
