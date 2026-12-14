@@ -740,3 +740,13 @@ def test_login_down_shows_a_page_to_browsers_and_json_to_scripts(sso, monkeypatc
     assert "Coba lagi" in r.text and '"detail"' not in r.text
     r = TestClient(app_mod.app).get("/api/me", headers={"Cookie": "kb_session=tok-baru"})
     assert r.json()["detail"].startswith("Layanan login")   # panggilan skrip tetap JSON
+
+
+def test_app_can_be_installed():
+    client = TestClient(app_mod.app)
+    manifest = client.get("/manifest.webmanifest").json()
+    assert manifest["display"] == "standalone"
+    for name in app_mod.PWA_FILES:  # publik, tanpa login
+        assert client.get("/" + name).status_code == 200, name
+    page = client.get("/").text
+    assert 'rel="manifest"' in page and 'src="/pwa.js"' in page

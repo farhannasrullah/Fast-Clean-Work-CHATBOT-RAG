@@ -1,0 +1,37 @@
+{
+  "name": "Kak Bina · TK Bina Fitrah",
+  "short_name": "Kak Bina",
+  "start_url": "/",
+  "scope": "/",
+  "id": "/",
+  "lang": "id",
+  "display": "standalone",
+  "background_color": "#eef0f5",
+  "theme_color": "#6d44b8",
+  "icons": [
+    {
+      "src": "/ikon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/ikon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/ikon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/ikon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
