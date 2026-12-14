@@ -6,6 +6,13 @@
 <meta name="theme-color" content="#6d44b8" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#111827" media="(prefers-color-scheme: dark)">
 <title>__BOT__ · __SCHOOL__</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="application-name" content="__BOT__">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="__BOT__">
+<link rel="apple-touch-icon" href="/ikon-180.png">
+<script defer src="/pwa.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <script defer src="/static/marked.min.js"></script>
@@ -129,6 +136,7 @@ svg { flex-shrink: 0; }
 .md code { font-size: 13.5px; background: var(--code); padding: 1px 6px; border-radius: 6px; }
 .md pre { background: var(--code); padding: 12px 14px; border-radius: 12px; overflow-x: auto; }
 .md pre code { background: none; padding: 0; }
+.tw th, .tw td { word-break: normal; overflow-wrap: normal; }  /* angka tidak dipotong; tabel digeser */
 .tw { overflow-x: auto; margin: 10px 0 14px; border: 1px solid var(--b); border-radius: 12px; background: var(--panel); }
 .md table { border-collapse: collapse; width: 100%; font-size: 14px; line-height: 1.5; }
 .md th, .md td { padding: 9px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--b); }
@@ -187,6 +195,11 @@ details.srcs[open] summary { background: var(--hover); }
 .cbar .hint { font-size: 12px; color: var(--t3); display: inline-flex; align-items: center; gap: 6px; }
 #send { width: 40px; height: 40px; border-radius: 8px; border: none; background: var(--accent); color: var(--on-accent);
         display: grid; place-items: center; cursor: pointer; transition: background .15s, opacity .15s, transform .1s; }
+.cact { display: flex; gap: 6px; margin-left: auto; flex-shrink: 0; }
+#mic { width: 40px; height: 40px; border-radius: 8px; border: none; background: transparent; color: var(--t2); cursor: pointer; display: grid; place-items: center; }
+#mic:hover { background: var(--hover); }
+#mic[hidden] { display: none; }
+#mic[aria-pressed="true"] { background: var(--red-bg); color: var(--red); }
 #send:hover:not(:disabled) { background: var(--accent-h); }
 #send:active:not(:disabled) { transform: scale(.94); }
 #send:disabled { opacity: .35; cursor: default; }
@@ -307,7 +320,10 @@ details.srcs[open] summary { background: var(--hover); }
           <textarea id="input" rows="1" maxlength="2000" placeholder="Apa yang ingin Bapak/Ibu tanyakan?" aria-label="Tulis pertanyaan"></textarea>
           <div class="cbar">
             <span class="hint"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>Menjawab dari dokumen sekolah</span>
-            <button type="submit" id="send" title="Kirim" aria-label="Kirim" disabled></button>
+            <span class="cact">
+              <button type="button" id="mic" title="Input suara" aria-label="Input suara" aria-pressed="false" hidden><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v4"/></svg></button>
+              <button type="submit" id="send" title="Kirim" aria-label="Kirim" disabled></button>
+            </span>
           </div>
         </form>
         <div class="chips" id="chips"></div>
@@ -329,6 +345,7 @@ const BOT = '__BOT__';
 const QUICK = ['Bagaimana cara mendaftar?', 'Berapa biaya sekolah?', 'Jadwal kegiatan minggu ini', 'Alamat sekolah di mana?', 'Kurikulum apa yang dipakai?', 'Apa saja fasilitasnya?'];
 const TOUCH = !!(window.matchMedia && matchMedia('(pointer: coarse)').matches);
 const isDrawer = () => matchMedia('(max-width: 1023px)').matches;
+if (TOUCH) input.placeholder = 'Tulis pertanyaan…';
 
 const svg = (d, s = 17, sw = 1.8) => '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' + sw +
   '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>';
@@ -738,7 +755,7 @@ function dropIfEmpty() {
 }
 function setEmpty(e) {
   main.classList.toggle('empty', e);
-  input.placeholder = e ? 'Apa yang ingin Bapak/Ibu tanyakan?' : 'Balas ' + BOT + '…';
+  input.placeholder = e ? (TOUCH ? 'Tulis pertanyaan…' : 'Apa yang ingin Bapak/Ibu tanyakan?') : 'Balas ' + BOT + '…';
   updateToBottom();
 }
 function setTitle() {
@@ -749,6 +766,7 @@ function setTitle() {
 function clearMsgs() { msgs.querySelectorAll('.m').forEach((n) => n.remove()); }
 function newChat() {
   if (busy) stop();
+  stopMic();
   cur = null; clearMsgs(); setEmpty(true); setTitle(); renderList(); greet();
   shell.classList.remove('open');
   input.value = ''; autosize();
@@ -782,6 +800,7 @@ function stop() { if (ctrl) ctrl.abort(); if (curTw) curTw.skip(); }
 async function send(text) {
   text = (text !== undefined ? text : input.value).trim();
   if (!text || busy) return;
+  stopMic();
   if (!cur) {
     cur = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), title: text.replace(/\s+/g, ' ').slice(0, 60), updated: Date.now(), messages: [] };
   }
@@ -886,6 +905,36 @@ async function send(text) {
 $('#composer').addEventListener('submit', (e) => { e.preventDefault(); if (busy) stop(); else send(); });
 $('#composer').addEventListener('click', (e) => { if (e.target === e.currentTarget || e.target.classList.contains('cbar')) input.focus(); });
 input.addEventListener('input', autosize);
+// tombol kirim/mikrofon tidak mengambil fokus, supaya keyboard HP tetap terbuka
+sendBtn.addEventListener('mousedown', (e) => e.preventDefault());
+
+// ---------- input suara (bawaan browser) ----------
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+const micBtn = $('#mic');
+let rec = null;
+function micState(on) { micBtn.setAttribute('aria-pressed', on); micBtn.title = on ? 'Berhenti merekam' : 'Input suara'; micBtn.setAttribute('aria-label', micBtn.title); }
+function stopMic() {
+  if (!rec) return;
+  const r = rec; rec = null; r.onresult = null; r.abort(); micState(false);  // hasil terlambat tidak mengisi ulang kotak
+}
+if (Recognition) {
+  micBtn.hidden = false;
+  micBtn.addEventListener('mousedown', (e) => e.preventDefault());
+  micBtn.onclick = () => {
+    if (rec) return stopMic();
+    const prefix = input.value.trim();
+    rec = new Recognition();
+    rec.lang = 'id-ID'; rec.interimResults = true;
+    rec.onresult = (e) => {
+      const heard = Array.from(e.results, (r) => r[0].transcript).join('');
+      input.value = (prefix + ' ' + heard).trim().slice(0, 2000);
+      input.dispatchEvent(new Event('input'));
+    };
+    rec.onerror = (e) => { if (e.error !== 'aborted') toast(e.error === 'not-allowed' ? 'Izinkan akses mikrofon di browser untuk memakai input suara.' : 'Suara tidak terdengar jelas. Silakan coba lagi.', 4000); };
+    rec.onend = () => { rec = null; micState(false); };
+    micState(true); rec.start();
+  };
+}
 input.addEventListener('keydown', (e) => {
   // HP/tablet: Enter = baris baru. Desktop: Enter kirim, Shift+Enter baris baru.
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !TOUCH) { e.preventDefault(); if (!busy) send(); }

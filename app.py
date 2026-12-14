@@ -1566,6 +1566,22 @@ def static_file(name: str):
                         headers={"Cache-Control": "public, max-age=86400"})
 
 
+# berkas PWA harus di akar (cakupan service worker) dan publik (manifest diambil tanpa cookie)
+PWA_FILES = {"manifest.webmanifest": "application/manifest+json", "pwa.js": "application/javascript",
+             "sw.js": "application/javascript", "ikon-180.png": "image/png", "ikon-192.png": "image/png",
+             "ikon-512.png": "image/png"}
+
+
+def _pwa_route(name: str, media: str) -> None:
+    app.add_api_route("/" + name, lambda: FileResponse(WEB_DIR / "pwa" / name, media_type=media,
+                                                       headers={"Cache-Control": "no-cache"}),
+                      methods=["GET"], include_in_schema=False)
+
+
+for _name, _media in PWA_FILES.items():
+    _pwa_route(_name, _media)
+
+
 def _web_links() -> tuple[str, str]:
     """(beranda, halaman login) web sekolah; kosong bila MAIN_WEB_LOGIN_URL belum diisi."""
     login = security.MAIN_WEB_LOGIN_URL
