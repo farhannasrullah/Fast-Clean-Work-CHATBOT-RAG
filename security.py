@@ -19,6 +19,8 @@ Buat token acak:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -48,6 +50,7 @@ if "<" in AUTH_VERIFY_URL + MAIN_WEB_LOGIN_URL:  # placeholder .env.example ters
     AUTH_VERIFY_URL = MAIN_WEB_LOGIN_URL = ""
 PUBLIC_CHAT = os.getenv("PUBLIC_CHAT", "0") == "1"  # 1 = tanpa login boleh tanya dokumen, tanpa data presensi
 SESSION_COOKIE = "kb_session"
+LOGOUT_COOKIE = "kb_keluar"  # penanda sesi web yang baru dipakai keluar; token bertanda sama tidak masuk otomatis
 STATE_COOKIE = "kb_sso_state"  # nilai acak sebelum ke login; token yang kembali wajib membawa state yang sama
 AUTH_CACHE_TTL = 60.0
 
@@ -118,6 +121,18 @@ def end_web_session(token: str) -> bool:
         return e.code == 401  # token sudah tidak berlaku
     except (OSError, HttpProtocolError):
         return False
+
+
+def session_mark(token: str) -> tuple[str, bool]:
+    """(penanda, web_bisa_mencabut) dari isi JWT. Web lama tidak menaruh "sid": sesinya di browser tetap hidup
+    setelah keluar, jadi penandanya akun itu sendiri. Isi token hanya dibaca; keabsahannya diperiksa web."""
+    try:
+        part = token.split(".")[1]
+        body = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        value = str(body.get("sid") or body["userId"])
+    except (IndexError, ValueError, KeyError, TypeError, AttributeError):
+        return "", False
+    return hashlib.sha256(value.encode()).hexdigest()[:24], bool(body.get("sid"))
 
 
 def verify_token(token: str) -> dict | None:

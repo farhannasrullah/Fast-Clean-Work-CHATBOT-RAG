@@ -1,7 +1,9 @@
 """Test skenario C500 untuk sinkronisasi (SSO, data A2, chat_logs, feedback, rate limit, prompt guard).
 Firestore memakai FakeFirestore di memori; tidak ada penulisan ke Firebase sungguhan. Jalankan: pytest"""
 
+import base64
 import contextlib
+import json
 import time
 from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
@@ -456,7 +458,42 @@ def test_logout_ends_the_web_session_so_web_cannot_sign_back_in(sso, monkeypatch
     monkeypatch.setattr(security, "PUBLIC_CHAT", False)
     r = client.post("/logout", headers={"Cookie": "kb_session=tok-wali"}, follow_redirects=False)
     assert calls == [("POST", "http://backend.test/api/auth/logout", "Bearer tok-wali")]
-    assert ("akun lain" in r.text and "web sekolah" in r.text) is not ended   # catatan hanya kalau web gagal dihubungi
+    assert "web sekolah" in r.text and "akun lain" in r.text   # token tanpa sid: web lama tidak bisa dicabut, katakan
+
+
+def _jwt(**claims):
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"h.{body}.s"
+
+
+@pytest.mark.parametrize("claims, note", [({"userId": "u1", "sid": "s1"}, False), ({"userId": "u1"}, True)])
+def test_logout_page_says_whether_web_was_signed_out(sso, monkeypatch, claims, note):
+    monkeypatch.setattr(security, "urlopen", lambda req, timeout: contextlib.nullcontext())
+    monkeypatch.setattr(security, "PUBLIC_CHAT", False)
+    r = client.post("/logout", headers={"Cookie": f"kb_session={_jwt(**claims)}"}, follow_redirects=False)
+    assert ("akun lain" in r.text) is note and "TK Islam Teladan Bina Fitrah" in r.text
+
+
+def test_same_web_session_is_not_signed_in_again_after_logout(sso, monkeypatch):
+    """Web lama tetap masuk setelah keluar di sini: token baru milik akun yang sama tidak boleh masuk sendiri."""
+    monkeypatch.setattr(security, "PUBLIC_CHAT", False)
+    monkeypatch.setattr(security, "urlopen", lambda req, timeout: contextlib.nullcontext())
+    monkeypatch.setattr(security, "_fetch_session", lambda token: {"name": "Bu Ani", "role": "teacher"})
+    own = TestClient(app_mod.app)
+
+    def back_from_web(token, path="/?masuk=1"):
+        state = own.get(path, follow_redirects=False).cookies["kb_sso_state"]
+        return own.get(f"/?token={token}&state={state}", follow_redirects=False)
+
+    assert back_from_web(_jwt(userId="u1", n=1)).status_code == 303
+    own.post("/logout", follow_redirects=False)
+    r = back_from_web(_jwt(userId="u1", n=2))
+    assert r.status_code == 200 and "Bu Ani" in r.text and 'href="/?lagi=1"' in r.text
+    assert own.cookies.get("kb_session") is None
+    assert back_from_web(_jwt(userId="u2")).status_code == 303 and own.cookies.get("kb_session")   # akun lain: langsung
+    own.post("/logout", follow_redirects=False)
+    assert back_from_web(_jwt(userId="u2", n=3), path="/?lagi=1").status_code == 303               # dipilih sendiri
+    assert own.cookies.get("kb_session")
 
 
 def test_logout_from_other_site_is_rejected():
