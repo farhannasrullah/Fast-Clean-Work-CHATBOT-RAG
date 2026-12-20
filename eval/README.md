@@ -105,11 +105,21 @@ Menulis `ringkasan.json` dan `per_pertanyaan.csv`. Metode yang dipakai:
 
 Baris yang tidak bisa dinilai otomatis ditulis ke `penilaian_manual.csv`. Isi kolom `lulus` dengan 1 atau 0, lalu jalankan `analisis.py` lagi.
 
-### Uji lewat HTTP (server yang sedang jalan, misalnya Railway)
+### Uji lewat HTTP (lingkungan operasional Railway)
+
+Railway memakai `PUBLIC_CHAT=0`, jadi butuh sesi login. Login web sekolah dilindungi Cloudflare Turnstile, maka sesi diambil dari browser biasa:
+
+1. Login ke `https://kak-bina.up.railway.app` lewat web sekolah di Chrome.
+2. F12, tab Application, Cookies, `https://kak-bina.up.railway.app`, salin nilai `kb_session`. Jangan dibagikan ke siapa pun.
+3. Dari folder repo:
 
 ```powershell
-python eval/run_eval.py --url https://<domain> --batas 40
-python eval/score_eval.py eval/hasil/hasil.jsonl
+$env:KB_TOKEN = Read-Host "kb_session"
+python eval/run_eval.py --url https://kak-bina.up.railway.app --out eval/hasil/railway.jsonl
+python eval/score_eval.py eval/hasil/railway.jsonl
 ```
 
-`run_eval.py` mengirim lewat `/api/chat/stream` tanpa cookie, jadi mengukur waktu respons di lingkungan operasional. Kuota Groq yang dipakai sama dengan pengguna asli.
+- Pertanyaan presensi dilewati karena dengan akun guru/admin jawabannya berisi data kehadiran anak sungguhan.
+- Semua pertanyaan masuk ke percakapan `eval-seed` di riwayat akunmu (tercatat di `chat_logs`, terhapus otomatis sesuai `CHAT_RETENTION_DAYS`) dan bisa dihapus dari menu riwayat.
+- Bila token kedaluwarsa, skrip berhenti dengan pesan 401. Ambil `kb_session` baru lalu jalankan perintah yang sama; yang sudah selesai dilewati.
+- Kuota Groq yang dipakai sama dengan pengguna asli, dan server produksi boleh pindah ke model cadangan.

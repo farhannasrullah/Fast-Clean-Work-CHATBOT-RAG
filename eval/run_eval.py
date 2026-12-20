@@ -8,6 +8,8 @@ Bisa dilanjutkan: id yang sudah berhasil di berkas hasil dilewati, jadi pengujia
 """
 import argparse
 import json
+import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -17,11 +19,11 @@ from pathlib import Path
 HERE = Path(__file__).parent
 
 
-def ask(url: str, token: str, message: str, history: list) -> dict:
+def ask(url: str, token: str, message: str, history: list, conv: str) -> dict:
     """Satu pertanyaan lewat SSE. ttft_s = waktu sampai potongan jawaban pertama tiba."""
     req = urllib.request.Request(
         url.rstrip("/") + "/api/chat/stream", method="POST",
-        data=json.dumps({"message": message, "history": history}).encode(),
+        data=json.dumps({"message": message, "history": history, "conversation_id": conv}).encode(),
         headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})})
     t0, first, event, final = time.perf_counter(), None, "", None
     with urllib.request.urlopen(req, timeout=300) as resp:
@@ -47,7 +49,8 @@ def ask(url: str, token: str, message: str, history: list) -> dict:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--url", default="http://localhost:8000")
-    p.add_argument("--token", default="", help="token SSO bila PUBLIC_CHAT=0")
+    p.add_argument("--token", default=os.getenv("KB_TOKEN", ""), help="nilai cookie kb_session bila PUBLIC_CHAT=0 (bawaan: env KB_TOKEN)")
+    p.add_argument("--percakapan", default="eval-seed", help="conversation_id agar riwayat uji mudah dihapus")
     p.add_argument("--seed", default=str(HERE / "seed_pertanyaan.jsonl"))
     p.add_argument("--out", default=str(HERE / "hasil" / "hasil.jsonl"))
     p.add_argument("--jeda", type=float, default=40, help="detik antar pertanyaan (TPM gpt-oss-120b 8.000)")
@@ -59,17 +62,20 @@ def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     done = {r["id"] for r in map(json.loads, out.read_text(encoding="utf-8").splitlines()) if not r.get("galat")} \
         if out.exists() else set()
-    todo = [s for s in seeds if s["id"] not in done][: a.batas or None]
+    # presensi dilewati: dengan akun guru/admin jawabannya berisi data kehadiran anak sungguhan
+    todo = [s for s in seeds if s["id"] not in done and s["rute"] != "presensi"][: a.batas or None]
     print(f"{len(done)} selesai, {len(todo)} dikirim sekarang -> {out}")
 
     for i, s in enumerate(todo, 1):
         row = {"id": s["id"], "waktu": datetime.now().isoformat(timespec="seconds")}
         for attempt in range(3):
             try:
-                row.update(ask(a.url, a.token, s["pertanyaan"], s.get("riwayat", [])), galat="")
+                row.update(ask(a.url, a.token, s["pertanyaan"], s.get("riwayat", []), a.percakapan), galat="")
                 break
             except urllib.error.HTTPError as e:  # 429 dari rate limiter server: tunggu lalu ulang
                 row["galat"] = f"HTTP {e.code}"
+                if e.code == 401:
+                    sys.exit("401: token kosong atau kedaluwarsa. Login lagi, ambil kb_session baru, lalu jalankan ulang.")
                 if e.code != 429:
                     break
                 time.sleep(int(e.headers.get("Retry-After") or 60))
