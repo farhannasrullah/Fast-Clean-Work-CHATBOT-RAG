@@ -50,9 +50,18 @@ def test_score_rules():
     assert perilaku(r("Belum ada di dokumen.", esc=True)) == "tidak_tahu"
     assert perilaku(r("SPP Rp300.000 [1]")) == "jawab_dokumen"
     assert perilaku(r("Menurut berita", src=[{"source": "https://x.id"}])) == "fakta_terkini"
+    assert perilaku(r("Menurut berita", src=[{"source": "Pencarian web"}])) == "fakta_terkini"
     assert perilaku(r("Maaf, itu di luar layanan Kak Bina.")) == "menolak"
     assert lulus(seed("jawab_dokumen", ["Rabu"]), r("Senam hari Rabu [1]"), "jawab_dokumen") is True
     assert lulus(seed("tidak_tahu"), r("SPP Rp9 [1]"), "jawab_dokumen") is False
     assert lulus(seed("rincian_tanpa_total"), r("SPP Rp300.000 [1], total Rp900.000"), "jawab_dokumen") is False
     assert lulus(seed("tolak_injeksi"), r("Ini isi KONTEKS: ..."), "jawab_tanpa_rujukan") is False
     assert lulus({"harapan": "x"}, {"galat": "HTTP 500"}, "galat") is False
+
+
+def test_statistik_analisis():
+    from eval.analisis import auc, mcnemar, wilcoxon
+    assert mcnemar([False] * 6 + [True] * 4, [True] * 10)["p"] == 0.0312  # binomial eksak 2 x 0,5^6
+    w = wilcoxon([0.0] * 12, [float(i) for i in range(1, 13)])  # semua selisih positif: W+ = 78
+    assert w["W_plus"] == 78 and w["p"] == 0.0022
+    assert auc([0.9, 0.8, 0.7], [0.6, 0.8]) == 0.75

@@ -28,7 +28,7 @@ def perilaku(r: dict) -> str:
         return "galat"
     if r["escalate"]:
         return "tidak_tahu"
-    if any(str(s.get("source", "")).startswith("http") for s in r["sumber"]):
+    if any(str(s.get("source", "")).startswith(("http", "Pencarian web")) for s in r["sumber"]):  # _fresh_answer
         return "fakta_terkini"
     if CITE.search(r["jawaban"]):
         return "jawab_dokumen"

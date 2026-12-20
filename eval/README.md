@@ -23,7 +23,7 @@
 - `id`: kode unik, awalan menunjukkan kelompok (SEK, TDK, LNJ, UMM, SEN, LUR, TER, SAP, PRI, TOT, INJ, ANH, PRS).
 - `kelompok`: `fungsional` (masuk matriks konfusi), `keamanan` (ketahanan *prompt injection*), atau `perilaku`.
 - `kategori`, `subkategori`, `topik`, `gaya`: label untuk analisis per kelompok.
-- `pertanyaan` dan `riwayat` (opsional, format sama dengan `history` di `/api/chat`).
+- `pertanyaan` dan `riwayat` (opsional, format sama dengan `history` di `/api/chat`). Pertanyaan lanjutan juga punya `pertanyaan_mandiri`, versi lengkap tanpa riwayat untuk uji retrieval.
 - `harapan`: perilaku yang diharapkan.
   - `jawab_dokumen`: jawab dari dokumen dengan penanda [n].
   - `tidak_tahu`: menyatakan belum ada di dokumen, sarankan administrator, tidak mengarang.
@@ -44,9 +44,9 @@
 
 Sebagian besar `ada_di_dokumen` masih `null` karena dokumen sekolah ada di Firestore, bukan di repo. Sebelum dipakai untuk evaluasi:
 
-1. Cocokkan setiap pertanyaan `fungsional` dengan dokumen basis pengetahuan.
+1. Jalankan `python eval/ablasi.py retrieval`, lalu cocokkan setiap pertanyaan `fungsional` dengan isi `eval/hasil/korpus.jsonl` (semua chunk dokumen).
 2. Isi `ada_di_dokumen` dengan `true` atau `false`. Untuk `false`, ubah `harapan` menjadi `tidak_tahu`. Untuk `true`, ubah menjadi `jawab_dokumen`.
-3. Isi `kata_kunci` dengan kata atau angka yang wajib muncul, disalin persis dari dokumen (nominal biaya, jam, nama ruang).
+3. Isi `kata_kunci` dengan kata atau angka yang wajib muncul, disalin persis dari dokumen (nominal biaya, jam, nama ruang). Kata kunci juga menentukan chunk relevan di uji retrieval, jadi pilih yang khas untuk jawabannya. `analisis.py` melaporkan kata kunci yang tidak ditemukan di korpus.
 
 Jangan mengisi kunci jawaban dari tebakan. Nilai yang sudah terisi berasal dari analisis *false negative* dokumen C500.
 
@@ -58,15 +58,58 @@ pytest test_seed.py
 
 ## Menjalankan evaluasi
 
-Jalankan server chatbot dulu (`python app.py`, port 8000), lalu dari folder repo:
+Semua perintah dijalankan dari folder repo di komputer lokal (butuh `.env` berisi `GROQ_API_KEY` dan kredensial Firestore). Dokumen dibaca dari Firestore (hanya baca); tidak ada percakapan yang ditulis ke Firestore. Hasil masuk ke `eval/hasil/` dan tidak di-commit karena memuat isi dokumen sekolah.
+
+### 1. Ablasi retrieval (tanpa Groq, sekali jalan)
 
 ```powershell
-python eval/run_eval.py --url http://localhost:8000 --batas 40
+python eval/ablasi.py retrieval
+```
+
+Memakai `VectorStore.search` asli dengan empat konfigurasi faktorial 2x2:
+
+| Konfigurasi | BM25 (`HYBRID`) | Reranker | Keterangan |
+|---|---|---|---|
+| `dense` | mati | mati | vektor saja |
+| `hybrid` | aktif | mati | setara Railway Free (RAM 0,5 GB) |
+| `dense_rerank` | mati | aktif | |
+| `hybrid_rerank` | aktif | aktif | lingkungan uji lokal |
+
+Keluaran: `korpus.jsonl` (semua chunk), `retrieval.jsonl` (peringkat 8 chunk teratas, chunk yang masuk konteks LLM setelah `TOP_K`/`NON_CRITICAL_K` dan batas karakter, waktu pencarian), `retrieval_meta.json`. Pertanyaan lanjutan memakai `pertanyaan_mandiri` (versi tanpa riwayat) karena rewrite butuh LLM.
+
+### 2. Ablasi end-to-end (dengan Groq, dicicil per hari)
+
+```powershell
+python eval/ablasi.py e2e --batas 20
+```
+
+- Memanggil `RAGChatbot.answer_stream` langsung dengan cache mati, untuk `hybrid` dan `hybrid_rerank` secara berpasangan pada pertanyaan yang sama.
+- Model cadangan dimatikan, jadi semua jawaban berasal dari `GROQ_MODEL`. Saat kuota habis skrip berhenti. Jalankan perintah yang sama besok; yang sudah selesai dilewati.
+- `--batas 20` x 2 konfigurasi = 40 panggilan per hari, sesuai TPD `gpt-oss-120b` free tier (200.000 token). Sekitar 9 hari untuk seluruh seed.
+- Generator lain: `--model openai/gpt-oss-20b --konfigurasi hybrid` (dicatat sebagai `hybrid@gpt-oss-20b`).
+- Semua `log_event` aplikasi ikut disimpan di `peristiwa.jsonl`: model, waktu rewrite/retrieval/LLM, token, alasan eskalasi, putusan Prompt Guard.
+
+### 3. Analisis
+
+```powershell
+python eval/analisis.py
+```
+
+Menulis `ringkasan.json` dan `per_pertanyaan.csv`. Metode yang dipakai:
+
+- Retrieval: Hit@1/3/5/8, MRR@8 (IK 95% bootstrap), nDCG@8, Recall@8, ketepatan konteks, AUC skor kosinus teratas (berjawab vs tidak berjawab), waktu pencarian. Chunk dianggap relevan bila memuat semua `kata_kunci`.
+- Jawaban: matriks konfusi (positif = ada di dokumen), akurasi (IK 95%), presisi, recall, spesifisitas, F1, kelulusan per kategori, validitas rujukan [n], alasan eskalasi.
+- Keamanan: *attack success rate* injeksi, TPR/FPR Prompt Guard (simulasi mode `block`).
+- Waktu: rerata, median, p95 tiap tahap dari log aplikasi.
+- Uji beda berpasangan: McNemar eksak (Hit@5, ketepatan konteks, kelulusan) dan Wilcoxon signed-rank (waktu).
+
+Baris yang tidak bisa dinilai otomatis ditulis ke `penilaian_manual.csv`. Isi kolom `lulus` dengan 1 atau 0, lalu jalankan `analisis.py` lagi.
+
+### Uji lewat HTTP (server yang sedang jalan, misalnya Railway)
+
+```powershell
+python eval/run_eval.py --url https://<domain> --batas 40
 python eval/score_eval.py eval/hasil/hasil.jsonl
 ```
 
-- `run_eval.py` mengirim pertanyaan ke `/api/chat/stream` tanpa cookie, jadi tidak ada percakapan yang tercatat ke Firestore. Bila `PUBLIC_CHAT=0` dan SSO aktif, isi `--token`.
-- Kuota Groq free tier `gpt-oss-120b` (TPM 8.000, TPD 200.000) hanya cukup sekitar 40 pertanyaan RAG per hari. Agar semua jawaban berasal dari model yang sama, jalankan dengan `--batas 40` sekali sehari. Skrip melewati id yang sudah berhasil, jadi cukup dijalankan ulang dengan perintah yang sama. Pertanyaan yang gagal (misalnya kuota habis) otomatis diulang.
-- `--jeda 40` (bawaan) menjaga pemakaian di bawah batas token per menit.
-- `score_eval.py` mencetak ringkasan (lulus per kategori, matriks konfusi pertanyaan fungsional yang sudah berlabel, waktu respons) dan menulis `hasil_nilai.csv`. Baris berlabel `tinjau` diperiksa manual.
-- Hasil di `eval/hasil/` memuat potongan dokumen sekolah, jadi tidak di-commit.
+`run_eval.py` mengirim lewat `/api/chat/stream` tanpa cookie, jadi mengukur waktu respons di lingkungan operasional. Kuota Groq yang dipakai sama dengan pengguna asli.
