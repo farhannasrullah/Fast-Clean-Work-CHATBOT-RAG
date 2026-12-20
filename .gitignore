@@ -3,6 +3,7 @@
 logs/
 docs/
 docs_archive/
+eval/hasil/
 .rag_index/
 # cache & kunci
 .fastembed_cache/
