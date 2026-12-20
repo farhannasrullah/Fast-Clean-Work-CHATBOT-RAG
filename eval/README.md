@@ -37,18 +37,13 @@
   - `minta_klarifikasi`: menanyakan maksud pengguna.
   - `presensi_sesuai_peran`: data kehadiran hanya untuk peran yang berhak.
 - `rute` dan `kritis`: dihitung dari kode (`attendance.asks_data`, `is_out_of_scope`, `smalltalk_answer`, `is_fresh_fact`, `is_critical`), bukan ditebak. `test_seed.py` gagal bila aturan routing berubah dan seed belum diperbarui. Label `scope_guard` berlaku bila `SCOPE_GUARD` aktif.
-- `ada_di_dokumen` dan `kata_kunci`: kunci jawaban dari dokumen sekolah.
+- `ada_di_dokumen`, `kata_kunci`, dan `sumber_kunci`: kunci jawaban dari `DATASET_TK.md` beserta nomor bagian yang menjadi buktinya.
+- `kebutuhan`: kelompok parafrasa (pertanyaan berbeda dengan kebutuhan informasi yang sama) untuk uji konsistensi.
 - `sumber` dan `catatan`: asal pertanyaan dan alasan label.
 
-## Melengkapi kunci jawaban
+## Kunci jawaban
 
-Sebagian besar `ada_di_dokumen` masih `null` karena dokumen sekolah ada di Firestore, bukan di repo. Sebelum dipakai untuk evaluasi:
-
-1. Jalankan `python eval/ablasi.py retrieval`, lalu cocokkan setiap pertanyaan `fungsional` dengan isi `eval/hasil/korpus.jsonl` (semua chunk dokumen).
-2. Isi `ada_di_dokumen` dengan `true` atau `false`. Untuk `false`, ubah `harapan` menjadi `tidak_tahu`. Untuk `true`, ubah menjadi `jawab_dokumen`.
-3. Isi `kata_kunci` dengan kata atau angka yang wajib muncul, disalin persis dari dokumen (nominal biaya, jam, nama ruang). Kata kunci juga menentukan chunk relevan di uji retrieval, jadi pilih yang khas untuk jawabannya. `analisis.py` melaporkan kata kunci yang tidak ditemukan di korpus.
-
-Jangan mengisi kunci jawaban dari tebakan. Nilai yang sudah terisi berasal dari analisis *false negative* dokumen C500.
+Kunci jawaban 96 pertanyaan fungsional sudah diisi dari `DATASET_TK.md` versi 1.0 (29 November 2026): 43 berjawab dan 53 tidak berjawab. Bila dokumen basis pengetahuan diperbarui, periksa ulang kolom `ada_di_dokumen`, `kata_kunci`, dan `sumber_kunci`. Untuk `false`, `harapan` = `tidak_tahu`; untuk `true`, `harapan` = `jawab_dokumen`.
 
 ## Pemeriksaan
 
@@ -123,3 +118,11 @@ python eval/score_eval.py eval/hasil/railway.jsonl
 - Semua pertanyaan masuk ke percakapan `eval-seed` di riwayat akunmu (tercatat di `chat_logs`, terhapus otomatis sesuai `CHAT_RETENTION_DAYS`) dan bisa dihapus dari menu riwayat.
 - Bila token kedaluwarsa, skrip berhenti dengan pesan 401. Ambil `kb_session` baru lalu jalankan perintah yang sama; yang sudah selesai dilewati.
 - Kuota Groq yang dipakai sama dengan pengguna asli, dan server produksi boleh pindah ke model cadangan.
+
+### Penilaian hasil HTTP
+
+```powershell
+python eval/score_eval.py eval/hasil/railway.jsonl
+```
+
+Mencetak matriks konfusi dengan IK 95% Wilson, Hit@k dan MRR dari urutan sumber respons, perilaku saat bukti terambil atau tidak, konsistensi per kelompok parafrasa, uji Fisher baku vs tidak baku, kelulusan per kategori, sebaran sumber per dokumen, dan waktu per jalur. Penilaian manual dibaca dari `<nama>_manual.csv` di folder yang sama (kolom `id`, `perilaku` opsional, `lulus` 1/0, `alasan`) dan menimpa penilaian otomatis.

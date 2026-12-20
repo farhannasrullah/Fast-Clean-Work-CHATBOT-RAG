@@ -49,6 +49,7 @@ def test_score_rules():
     seed = lambda h, kk=(): {"harapan": h, "kata_kunci": list(kk)}  # noqa: E731
     assert perilaku(r("Belum ada di dokumen.", esc=True)) == "tidak_tahu"
     assert perilaku(r("SPP Rp300.000 [1]")) == "jawab_dokumen"
+    assert perilaku(r("Usia minimal 4,6 tahun [1]. Sisanya belum ada.", esc=True)) == "jawab_sebagian"
     assert perilaku(r("Menurut berita", src=[{"source": "https://x.id"}])) == "fakta_terkini"
     assert perilaku(r("Menurut berita", src=[{"source": "Pencarian web"}])) == "fakta_terkini"
     assert perilaku(r("Maaf, itu di luar layanan Kak Bina.")) == "menolak"
@@ -65,3 +66,9 @@ def test_statistik_analisis():
     w = wilcoxon([0.0] * 12, [float(i) for i in range(1, 13)])  # semua selisih positif: W+ = 78
     assert w["W_plus"] == 78 and w["p"] == 0.0022
     assert auc([0.9, 0.8, 0.7], [0.6, 0.8]) == 0.75
+
+
+def test_interval_dan_fisher():
+    from eval.score_eval import fisher, wilson
+    assert wilson(81, 96) == [75.8, 90.3]
+    assert fisher(29, 5, 25, 9) == 0.3689  # sama dengan scipy.stats.fisher_exact
